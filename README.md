@@ -234,3 +234,7 @@ python3 scripts/red_check.py  # RED 反证：把修复回退后，对应测试�
 ## License
 
 Apache-2.0
+
+## 更多
+
+这只是其中一件。其余项目（含每个数字的落盘来源与复现命令）在 [AI Agent 求职作品集](https://wanxiangapp.xyz/portfolio/) 里。
