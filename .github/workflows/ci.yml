@@ -8,6 +8,7 @@ concurrency:
 
 jobs:
   tests:
+    timeout-minutes: 30
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -33,6 +34,7 @@ jobs:
   # 影子门禁：拿仓库里那 5 次实测基线互相判定，只留读数、不阻断（换成 --strict 才会拦人）。
   # 目的：门禁阈值先在这里跑一段时间，看误报率，再决定要不要上强制门。
   shadow-gate:
+    timeout-minutes: 30
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
