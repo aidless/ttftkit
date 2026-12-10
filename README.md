@@ -9,7 +9,7 @@
 v0.2 加了两块：**GPU 显存/利用率采样**（`--gpu auto|none|command`，验收标准是「注入已知泄漏必须看得见单调上涨」）与**影子门禁**（先在 CI 里只留读数、不拦人，观察误报后再收紧）。想按 JD 一条条练，见 [`docs/labs.md`](docs/labs.md)。
 
 ```bash
-pip install ttftkit       # PyPI 0.4.0（含 scan / gate / report）
+pip install ttftkit       # PyPI（当前版本见 CHANGELOG 发布状态）
 pip install -e .          # 或：git clone 后装源码版
 ttftkit run --endpoint http://127.0.0.1:8000/v1/chat/completions \
     --model Qwen/Qwen2.5-7B-Instruct --requests 32 --concurrency 8 \
@@ -17,7 +17,15 @@ ttftkit run --endpoint http://127.0.0.1:8000/v1/chat/completions \
 ttftkit gate results/run.json --policy configs/policy.json --baseline baselines/main.json
 ```
 
-没有 GPU 或本地模型时，先用仓内假端点（stdlib、纯离线）把 run → gate 全链跑通：
+没有 GPU 或本地模型时，先用假端点把 run → gate 全链跑通。装好 0.4.1 后一条命令即可
+（假端点在进程内启动，两轮 run + gate，报告写 `results/demo/`，退出码与 gate 一致）：
+
+```bash
+ttftkit demo
+# 预期：两次 run 成功 4/4、gate 三项 PASS、退出码 0（2026-12-11 实测；TTFT/吞吐为桩延迟，不是模型性能）
+```
+
+也可以手动分三步（与 demo 内部是同一个假端点）：
 
 ```bash
 python3 scripts/fake_openai_server.py --port 8123 &   # 固定延迟的假 SSE 端点

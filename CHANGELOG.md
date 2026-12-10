@@ -2,6 +2,19 @@
 
 格式按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)；版本号按语义化版本。
 
+## [0.4.1] - 2026-12-11
+
+### 新增
+
+- **`ttftkit demo` 一键离线演示**：进程内启动假端点（`ttftkit.fake_server`，与
+  `scripts/fake_openai_server.py` 同一固定 SSE 流），跑 baseline+candidate 两轮、
+  写 `run1/run2` 报告与 `policy.json`（口径同 `configs/policy.json`），最后过 gate。
+  输出全程标注「数字是桩的固定延迟，不是真实模型性能」；退出码与 gate 一致
+  （0 通过 / 1 不通过 / 2 用法错误）。装好后一条命令即可，不再需要背景启动脚本。
+
+发布状态：代码随本仓提交并打 tag v0.4.1；PyPI 上传由 release 工作流（trusted
+publishing）执行，是否已上架以 PyPI 版本列表为准，不在本文件里预写结论。
+
 ## [0.4.0] - 2026-11-19
 
 ### 实测

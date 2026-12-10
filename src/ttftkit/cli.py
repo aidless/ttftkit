@@ -11,6 +11,7 @@ import sys
 from pathlib import Path
 
 from . import __version__
+from .fake_server import start_fake_server, stop_fake_server
 from .gate import evaluate
 from .hardware import command_sampler, detect_sampler
 from .report import markdown, write, write_scan
@@ -159,28 +160,88 @@ def cmd_scan(args) -> int:
     return 0
 
 
-def cmd_gate(args) -> int:
-    candidate = _load(args.report)
-    policy = _load(args.policy)
-    baseline = _load(args.baseline) if args.baseline else None
-    verdict = evaluate(candidate, policy, baseline)
+def _print_gate_verdict(verdict) -> None:
     for check in verdict["checks"]:
         observed = check.get("observed")
         observed_text = "n/a" if observed is None else f"{observed:g}"
         print(
-            f"[{check['status']:4}] {check['metric']:<24} "
-            f"观测={observed_text:<12} {check.get('reason', '')}"
+            f"[{check['status']:4}] {check['metric']:<24} 观测={observed_text:<12} {check.get('reason', '')}"
         )
     for reason in verdict["reasons"]:
         stream = sys.stderr if verdict["exit_code"] else sys.stdout
         print(f"ttftkit: {reason}", file=stream)
     print(f"结论：exit={verdict['exit_code']}（0=通过 1=不通过 2=配置/可比性错误）")
+
+
+def cmd_gate(args) -> int:
+    candidate = _load(args.report)
+    policy = _load(args.policy)
+    baseline = _load(args.baseline) if args.baseline else None
+    verdict = evaluate(candidate, policy, baseline)
+    _print_gate_verdict(verdict)
     return verdict["exit_code"]
 
 
 def cmd_report(args) -> int:
     print(markdown(_load(args.report)))
     return 0
+
+
+def cmd_demo(args) -> int:
+    """One-command offline demo: fake endpoint -> run x2 -> gate.
+
+    The numbers are the stub's scripted delays (see fake_server.CHUNKS);
+    the demo proves the chain, not any model's performance. Policy limits
+    mirror configs/policy.json (absolute, generous) so the demo verdict
+    does not hinge on same-stub jitter between the two runs.
+    """
+    out_dir = Path(args.output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    policy = {"limits": {"ttft_ms.p95": 1000, "tpot_ms.p95": 100, "error_rate": 0}}
+    policy_path = out_dir / "policy.json"
+    policy_path.write_text(json.dumps(policy, indent=2) + "\n", encoding="utf-8")
+    server, thread = start_fake_server()
+    try:
+        endpoint = f"http://127.0.0.1:{server.server_port}/v1/chat/completions"
+        print("ttftkit demo: 离线假端点（无 GPU / 模型 / 外网），数字是桩的固定延迟，不是真实模型性能。")
+        print(f"假端点：{endpoint}（model=fake-offline）")
+
+        def one_run(label: str) -> dict:
+            result = asyncio.run(
+                run_benchmark(
+                    endpoint=endpoint,
+                    model="fake-offline",
+                    prompt=DEFAULT_PROMPT,
+                    requests=args.requests,
+                    concurrency=args.concurrency,
+                    max_tokens=args.max_tokens,
+                    warmup=0,
+                    timeout_s=30,
+                    profile="fake-offline-demo",
+                    sampler=None,
+                )
+            )
+            json_path, md_path = write(result, out_dir / f"{label}.json")
+            summary = result["summary"]
+            tps = summary["output_tokens_per_s"]
+            tps_text = "n/a" if tps is None else f"{round(tps, 2)}"
+            print(
+                f"{label}：报告 {json_path}  {md_path}；成功 "
+                f"{summary['successful_requests']}/{summary['requests']}，"
+                f"错误率 {summary['error_rate']:.3f}，token 吞吐 {tps_text}"
+            )
+            return result
+
+        baseline = one_run("run1")
+        candidate = one_run("run2")
+        verdict = evaluate(candidate, policy, baseline)
+        _print_gate_verdict(verdict)
+        print(
+            f"演示文件：{out_dir / 'run1.json'}、{out_dir / 'run2.json'}、{policy_path}（另有同名 .md 报告）"
+        )
+        return verdict["exit_code"]
+    finally:
+        stop_fake_server(server, thread)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -251,6 +312,15 @@ def build_parser() -> argparse.ArgumentParser:
     report = sub.add_parser("report", help="把 JSON 报告渲染为 Markdown")
     report.add_argument("report")
     report.set_defaults(func=cmd_report)
+    demo = sub.add_parser(
+        "demo",
+        help="一键离线演示：假端点 run×2 + gate（数字为桩的固定延迟，非真实模型性能）",
+    )
+    demo.add_argument("--output-dir", default="results/demo", help="演示报告输出目录")
+    demo.add_argument("--requests", type=int, default=4, help="每轮请求数（默认 4）")
+    demo.add_argument("--concurrency", type=int, default=2, help="并发（默认 2）")
+    demo.add_argument("--max-tokens", type=int, default=5, help="单请求生成上限（默认 5）")
+    demo.set_defaults(func=cmd_demo)
     return parser
 
 
