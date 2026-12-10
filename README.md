@@ -17,6 +17,22 @@ ttftkit run --endpoint http://127.0.0.1:8000/v1/chat/completions \
 ttftkit gate results/run.json --policy configs/policy.json --baseline baselines/main.json
 ```
 
+没有 GPU 或本地模型时，先用仓内假端点（stdlib、纯离线）把 run → gate 全链跑通：
+
+```bash
+python3 scripts/fake_openai_server.py --port 8123 &   # 固定延迟的假 SSE 端点
+ttftkit run --endpoint http://127.0.0.1:8123/v1/chat/completions \
+    --model fake-offline --requests 4 --concurrency 2 --max-tokens 5 \
+    --output results/fake1.json
+ttftkit run --endpoint http://127.0.0.1:8123/v1/chat/completions \
+    --model fake-offline --requests 4 --concurrency 2 --max-tokens 5 \
+    --output results/fake2.json
+ttftkit gate results/fake2.json --policy configs/policy.json --baseline results/fake1.json
+# 预期：两次 run 成功 4/4 且退出码 0；gate 三项 PASS、退出码 0（2026-12-11 实测）
+```
+
+假端点的数字只是它写死的延迟（首 token 约 60 ms），证明链路可用，不代表任何模型性能。
+
 > **结论索引：见 [docs/FINDINGS.md](docs/FINDINGS.md)** —— 每条实测结论（F1–F7）+ 数字 + 证据文件 + 复现命令，含三条「不要这样引用」的坑（flag=0 的分叉不是缺陷、8 条 query 的 3/8 不是总体率、n<20 的 p99 不是分位数）。
 
 ## 为什么不用现成的
