@@ -195,6 +195,19 @@ CI 里先用**影子模式**（`scripts/shadow_gate.py` 不带 `--strict` 时恒
 
 `run` 自身在**有请求失败时返回 1**，所以即使不配 `gate` 也不会把坏结果当成功。`gate` 则按策略里的失败预算判（默认 0，即任何失败都不放行）。
 
+也可以直接用本仓的 GitHub Action（从 action 自身 checkout 安装 ttftkit，版本与 gate 逻辑同源）：
+
+```yaml
+- uses: aidless/ttftkit@v0.5.0
+  with:
+    report: results/run.json
+    policy: configs/policy.json
+    baseline: baselines/main.json   # 可选，相对回归规则需要
+    # fail-on-gate: "false"        # 影子模式：只留读数，不阻断
+```
+
+Action 以 gate 退出码（0 通过 / 1 不通过 / 2 配置错误）结束 step，并把退出码写到 `exit-code` output。
+
 ## 一次真实运行（本机 CPU，仅演示链路）
 
 Ryzen 5800H / 无 GPU / ollama `qwen2.5-coder:0.5b`，3 请求、并发 1、`max_tokens=16`：

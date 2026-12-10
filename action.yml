@@ -1,0 +1,55 @@
+name: ttftkit-gate
+description: >-
+  Gate an LLM-serving benchmark report against a ttftkit policy (and an
+  optional baseline). Installs ttftkit from this action's own checkout so
+  the action ref and the gate binary always match. The step exits with
+  the gate's exit code (0 pass / 1 fail / 2 config error) unless
+  fail-on-gate is "false" (shadow mode: report only, never block).
+author: aidless
+
+inputs:
+  report:
+    description: "Path to a ttftkit run report (JSON)."
+    required: true
+  policy:
+    description: "Path to a gate policy JSON (limits/regressions)."
+    required: true
+  baseline:
+    description: "Optional baseline report for regression rules."
+    required: false
+    default: ""
+  fail-on-gate:
+    description: "Fail the step when the gate verdict is not PASS (exit 1 or 2). Set \"false\" for shadow mode."
+    required: false
+    default: "true"
+
+outputs:
+  exit-code:
+    description: "ttftkit gate exit code (0=pass, 1=fail, 2=config/comparability error)."
+    value: ${{ steps.gate.outputs.exit-code }}
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+      with:
+        python-version: "3.11"
+    - id: gate
+      shell: bash
+      env:
+        INPUT_REPORT: ${{ inputs.report }}
+        INPUT_POLICY: ${{ inputs.policy }}
+        INPUT_BASELINE: ${{ inputs.baseline }}
+        INPUT_FAIL: ${{ inputs.fail-on-gate }}
+      run: |
+        set -u
+        python -m pip install --quiet "$GITHUB_ACTION_PATH"
+        baseline_args=""
+        if [ -n "$INPUT_BASELINE" ]; then baseline_args="--baseline $INPUT_BASELINE"; fi
+        rc=0
+        ttftkit gate "$INPUT_REPORT" --policy "$INPUT_POLICY" $baseline_args || rc=$?
+        echo "exit-code=$rc" >> "$GITHUB_OUTPUT"
+        if [ "$INPUT_FAIL" = "true" ]; then
+          exit "$rc"
+        fi
+        exit 0

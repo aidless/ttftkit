@@ -2,6 +2,20 @@
 
 格式按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)；版本号按语义化版本。
 
+## [0.5.0] - 2026-12-11
+
+### 新增
+
+- **GitHub Action 入口（`action.yml`，复合 action）**：`uses: aidless/ttftkit@v0.5.0`
+  即可对一份 run 报告过 gate（report/policy 必填，baseline 可选）。
+  从 action 自身 checkout 安装 ttftkit，保证 action ref 与 gate 二进制同源；
+  step 以 gate 退出码（0/1/2）结束，并写 `exit-code` output；
+  `fail-on-gate: "false"` 为影子模式（只留读数，不阻断）。
+
+发布状态：代码随本仓提交并打 tag v0.5.0；PyPI 上传由 release 工作流
+（trusted publishing）执行，0.4.1 的发布流曾因 PyPI 侧 pending publisher
+未登记而 failure，是否上架以 PyPI 版本列表为准。
+
 ## [0.4.1] - 2026-12-11
 
 ### 新增
