@@ -11,7 +11,7 @@ import sys
 from pathlib import Path
 
 from . import __version__
-from .fake_server import start_fake_server, stop_fake_server
+from .fake_server import start_fake_server, start_serial_fake_server, stop_fake_server
 from .gate import evaluate
 from .hardware import command_sampler, detect_sampler
 from .report import markdown, write, write_scan
@@ -79,6 +79,8 @@ def cmd_run(args) -> int:
             top_p=args.top_p,
             seed=args.seed,
             server_env=_parse_kv(args.server_env),
+            arrival_rate=args.arrival_rate,
+            arrival_seed=args.arrival_seed,
         )
     )
     json_path, md_path = write(result, args.output)
@@ -187,6 +189,48 @@ def cmd_report(args) -> int:
     return 0
 
 
+def _demo_open_loop(args) -> int:
+    """开环演示：同一串行端点（服务率 10 req/s）跑闭环与开环各一轮。
+
+    闭环 c=4 时客户端被完成速度限速，TTFT 只看到服务时间；开环按
+    40 req/s 硬推（远超服务率），排队在 TTFT 里原形毕露——同一台
+    「服务器」，两种负载形态给出数量级的 TTFT 读数，这正是闭环测量
+    的 coordinated omission。数字仍是桩的（串行 100ms/请求），证明的
+    是测量形态差异，不是任何真实端点性能。
+    """
+    out_dir = Path(args.output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    server, thread = start_serial_fake_server(service_s=0.1)
+    try:
+        endpoint = f"http://127.0.0.1:{server.server_port}/v1/chat/completions"
+        print("ttftkit demo --open-loop: 串行假端点（服务率 10 req/s，桩延迟 100ms/请求）。")
+        n = 24
+        closed = asyncio.run(run_benchmark(
+            endpoint=endpoint, model="fake-serial", prompt=DEFAULT_PROMPT,
+            requests=n, concurrency=4, max_tokens=5, warmup=0, timeout_s=60,
+            profile="fake-serial-demo", sampler=None))
+        opened = asyncio.run(run_benchmark(
+            endpoint=endpoint, model="fake-serial", prompt=DEFAULT_PROMPT,
+            requests=n, concurrency=1, max_tokens=5, warmup=0, timeout_s=60,
+            profile="fake-serial-demo", sampler=None,
+            arrival_rate=40.0, arrival_seed=0))
+        for label, result in (("闭环 c=4", closed), ("开环 40rps", opened)):
+            json_path, md_path = write(result, out_dir / f"openloop-{label.split()[0]}.json")
+            s = result["summary"]
+            ttft95 = s["ttft_ms"]["p95"]
+            print(f"{label}：成功 {s['successful_requests']}/{s['requests']}，"
+                  f"TTFT p95={ttft95:.1f} ms，报告 {json_path}")
+        c95 = closed["summary"]["ttft_ms"]["p95"]
+        o95 = opened["summary"]["ttft_ms"]["p95"]
+        print(f"同一端点：开环 TTFT p95 是闭环的 {o95 / c95:.1f}×"
+              "（差额全是闭环测不出的排队，不是服务变慢）")
+        ok = (closed["summary"]["successful_requests"] == n
+              and opened["summary"]["successful_requests"] == n)
+        return 0 if ok else 1
+    finally:
+        stop_fake_server(server, thread)
+
+
 def cmd_demo(args) -> int:
     """One-command offline demo: fake endpoint -> run x2 -> gate.
 
@@ -195,6 +239,8 @@ def cmd_demo(args) -> int:
     mirror configs/policy.json (absolute, generous) so the demo verdict
     does not hinge on same-stub jitter between the two runs.
     """
+    if getattr(args, "open_loop", False):
+        return _demo_open_loop(args)
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     policy = {"limits": {"ttft_ms.p95": 1000, "tpot_ms.p95": 100, "error_rate": 0}}
@@ -280,6 +326,12 @@ def build_parser() -> argparse.ArgumentParser:
                           "不声明就保持「未声明」，不会被当成默认值 0")
     run.add_argument("--seed", type=int, default=None,
                      help="随机种子（非负整数），缺省不发送")
+    run.add_argument("--arrival-rate", type=float, default=None, metavar="RPS",
+                     help="开环负载：按泊松到达率（请求/秒）派发，与完成无关；"
+                          "延迟从预定派发时刻起算（抓闭环测不出的排队）。"
+                          "缺省走闭环固定 worker。开环报告只与同到达率的开环报告可比")
+    run.add_argument("--arrival-seed", type=int, default=0,
+                     help="开环调度偏移的种子（非负整数，默认 0，可复现同一调度）")
     run.set_defaults(func=cmd_run)
 
     scan_cmd = sub.add_parser("scan", help="多级并发扫描：满足 SLO 的最高负载（SLO-qualified goodput）")
@@ -320,6 +372,8 @@ def build_parser() -> argparse.ArgumentParser:
     demo.add_argument("--requests", type=int, default=4, help="每轮请求数（默认 4）")
     demo.add_argument("--concurrency", type=int, default=2, help="并发（默认 2）")
     demo.add_argument("--max-tokens", type=int, default=5, help="单请求生成上限（默认 5）")
+    demo.add_argument("--open-loop", action="store_true",
+                      help="开环对比演示：串行假端点上闭环 vs 开环 TTFT 对照")
     demo.set_defaults(func=cmd_demo)
     return parser
 

@@ -1,9 +1,18 @@
-"""固定 worker 的闭环负载；warmup 在测量窗口之外。"""
+"""两种负载形态：固定 worker 的闭环负载（默认），或按泊松到达率派发的
+开环负载（arrival_rate 给定时）。warmup 在测量窗口之外。
+
+开环为什么存在：闭环下 worker 必须等上一请求完成才发下一个，服务端一旦
+排队，客户端自动降速——量到的延迟只是「被限速后的延迟」，队列有多长
+永远看不见（coordinated omission）。开环按与完成无关的到达时刻派发，
+延迟从预定时刻起算，排队原形毕露。两份报告的负载形态不同即不可比
+（gate 的 _check_load_shape），不能拿开环 TTFT 去比闭环基线。
+"""
 import asyncio
 import hashlib
 import math
+import random
 import time
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from urllib.parse import urlsplit
 
 import httpx
@@ -24,7 +33,7 @@ async def run_benchmark(*, endpoint, model, prompt, requests=8, concurrency=1,
                         slo_ttft_ms=None, slo_tpot_ms=None, sampler=None,
                         sample_interval_s=0.25, capture_outputs=False,
                         temperature=0, top_p=None, seed=None, prompts=None,
-                        server_env=None):
+                        server_env=None, arrival_rate=None, arrival_seed=0):
     for key, value in [('requests', requests), ('concurrency', concurrency), ('max_tokens', max_tokens)]:
         if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
             raise ValueError(f'{key} must be a positive integer')
@@ -48,6 +57,14 @@ async def run_benchmark(*, endpoint, model, prompt, requests=8, concurrency=1,
         raise ValueError('top_p must be a number in (0, 1]')
     if seed is not None and (not isinstance(seed, int) or isinstance(seed, bool) or seed < 0):
         raise ValueError('seed must be a nonnegative integer')
+    # 开环参数校验（fail-closed，与 seed 同口径）：arrival_rate 给定时必须是
+    # 有限正数；arrival_seed 必须是非负整数（调度偏移可复现，但延迟读数仍是实测）。
+    if arrival_rate is not None and (isinstance(arrival_rate, bool)
+                                     or not isinstance(arrival_rate, (int, float))
+                                     or not math.isfinite(arrival_rate) or arrival_rate <= 0):
+        raise ValueError('arrival_rate must be finite and positive')
+    if not isinstance(arrival_seed, int) or isinstance(arrival_seed, bool) or arrival_seed < 0:
+        raise ValueError('arrival_seed must be a nonnegative integer')
     # 多 prompt 独立样本口径（verdict-matrix 补充发现 2）：单 prompt × 单 seed
     # 的 N 个请求是同一 query 的 N 份拷贝，divergence_rate 的分母是槽位数
     # 不是独立 query。prompts 给定时每请求用自己的 prompt、seed+i 独立种子。
@@ -78,9 +95,15 @@ async def run_benchmark(*, endpoint, model, prompt, requests=8, concurrency=1,
         return payload
 
     payload = _payload_for(0)
-    limits = httpx.Limits(
-        max_connections=concurrency, max_keepalive_connections=concurrency
-    )
+    if arrival_rate is not None:
+        # 开环：连接池不能成为客户端侧的闭环瓶颈（那会把排队又藏回去），
+        # 上限放宽到全部请求可同时在飞；排队只允许发生在服务端。
+        limits = httpx.Limits(max_connections=requests,
+                              max_keepalive_connections=min(requests, 64))
+    else:
+        limits = httpx.Limits(
+            max_connections=concurrency, max_keepalive_connections=concurrency
+        )
     async with httpx.AsyncClient(headers=headers, limits=limits, trust_env=False) as client:
         for i in range(warmup):
             rec = await measure_request(client, payload, index=i, path=endpoint, timeout_s=timeout_s)
@@ -109,6 +132,19 @@ async def run_benchmark(*, endpoint, model, prompt, requests=8, concurrency=1,
                                         error=f'internal error: {type(exc).__name__}')
                 records.append(rec)
 
+        async def dispatch_one(index, origin):
+            dispatched_at = time.perf_counter()
+            try:
+                rec = await measure_request(client, _payload_for(index), index=index,
+                                            path=endpoint, timeout_s=timeout_s,
+                                            capture_text=capture_outputs,
+                                            origin_t0=origin)
+            except Exception as exc:  # 与 worker 同口径：单请求意外不中断整批
+                rec = RequestRecord(index=index, ok=False, latency_ms=0.0,
+                                    started_at=origin,
+                                    error=f'internal error: {type(exc).__name__}')
+            return replace(rec, scheduled_lag_ms=(dispatched_at - origin) * 1000)
+
         collector = Collector(sampler, interval_s=sample_interval_s) if sampler is not None else None
         if collector is not None:
             collector.start()  # 先采一次窗口起点，再开线程
@@ -117,7 +153,32 @@ async def run_benchmark(*, endpoint, model, prompt, requests=8, concurrency=1,
         monitor = LagMonitor()
         await monitor.start()
         start = time.perf_counter()
-        await asyncio.gather(*(worker() for _ in range(workers)))
+        if arrival_rate is not None:
+            # 泊松到达：间隔 ~ Exp(rate)，用逆 CDF 手工生成（-ln(1-U)/rate）。
+            # 不用 rng.expovariate：其参数语义在 3.12 前后从「均值」翻转成
+            # 「率」，传错方向会让调度慢上千倍而表面上只是「跑得很久」。
+            # 固定种子 → 调度可复现，延迟仍是实测读数。
+            rng = random.Random(arrival_seed)
+            offsets = []
+            t = 0.0
+            for _ in range(requests):
+                u = rng.random()
+                t += -math.log(1.0 - u) / float(arrival_rate)
+                offsets.append(t)
+            tasks = []
+
+            async def pump():
+                for index, off in enumerate(offsets):
+                    origin = start + off
+                    delay = origin - time.perf_counter()
+                    if delay > 0:
+                        await asyncio.sleep(delay)
+                    tasks.append(asyncio.create_task(dispatch_one(index, origin)))
+
+            await pump()
+            records = list(await asyncio.gather(*tasks))
+        else:
+            await asyncio.gather(*(worker() for _ in range(workers)))
         duration = time.perf_counter() - start
         lag_block = await monitor.stop()
         # 统一形状：client 块与 hardware 块一样是「容器 + 子字段」，
@@ -139,6 +200,15 @@ async def run_benchmark(*, endpoint, model, prompt, requests=8, concurrency=1,
         # 否则「batch 改变输出」这件事无法归因：是缺陷还是该 flag 的预期行为。
         # fail-closed：显式声明才写；不声明就保持缺键（未声明 ≠ 默认值）。
         config['server_env'] = dict(sorted(server_env.items()))
+    if arrival_rate is not None:
+        # 与 server_env 同惯例：显式声明才写键。闭环报告保持缺键，
+        # gate 把缺键读成 closed-loop，与老报告互比不变。
+        # 注意 concurrency 参数在开环下不进执行（连接上限=全部请求），
+        # 但仍如实记录在 config——两份开环报告请用同一 --concurrency 复跑，
+        # 否则 gate 按 CONFIG_KEYS 判不可比（保守方向）。
+        config['load_mode'] = 'open-loop'
+        config['arrival_rate'] = float(arrival_rate)
+        config['arrival_seed'] = arrival_seed
     if capture_outputs:
         # invariance 闸的证据面：只收成功请求的输出文本，按请求序号排。
         # 失败请求由 error_rate/失败预算规则管，这里不掺和。

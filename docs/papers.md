@@ -25,7 +25,7 @@
 - **验证**：USENIX 官方会议页面存在该题目 ✅（[链接](https://www.usenix.org/conference/nsdi-06/open-versus-closed-cautionary-tale)）；无 DOI，故不做 DOI 验真。
 - **主张**：闭环（closed-loop）负载下，系统的响应时间反馈会影响请求发起节奏，测得的「吞吐-延迟」关系与开环/半开环的到达过程不同；用闭环结论去推断生产（近似开环）行为会偏。
 - **对 ttftkit 的启示**：ttftkit 只做**闭环并发**，所以它的数字只能回答「在 K 个并发客户端下」，不能回答「在 R req/s 到达率下」。v0.3 的 `scan` 子命令用**多级并发扫描 + SLO 判定**逼近「最大 SLO 满足负载」，但仍是闭环——这点必须写在报告与 README，不许滑成「生产容量」。
-- **状态**：口径已写入 `docs/metrics.md` 与 `scan` 输出说明；开环模式列为 roadmap（未实现）。
+- **状态**：口径已写入 `docs/metrics.md` 与 `scan` 输出说明。开环模式于 v0.6.0 实现（`run --arrival-rate/--arrival-seed`，泊松到达 + 延迟从预定时刻起算 + `scheduled_lag_ms` 区分客户端迟到；闭环/开环互比在 gate 判不可比 exit 2）。实测对照（串行桩端点服务率 10 req/s）：闭环 TTFT p95 406ms vs 开环 40rps 1644ms（4.0×）。`scan` 子命令仍是闭环多级扫描，未改为开环。
 
 ### A3. 单个 GPU 利用率数字藏住了机制
 

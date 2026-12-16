@@ -34,6 +34,9 @@ class RequestRecord:
     # 捕获的输出文本（capture_text=True 时才有）：invariance 闸的证据面。
     # None = 没开捕获（没测）；"" = 开了捕获但没收到内容。两者语义不同。
     output_text: str | None = None
+    # 开环负载（arrival_rate）专用：调度时刻到实际派发的延迟（毫秒）。
+    # None = 闭环模式（派发即测量起点，无调度延迟概念），不是「0 没测到」。
+    scheduled_lag_ms: float | None = None
 
     @property
     def tpot_ms(self) -> float | None:

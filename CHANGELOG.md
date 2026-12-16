@@ -2,6 +2,35 @@
 
 格式按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)；版本号按语义化版本。
 
+## [0.6.0] - 2026-12-16
+
+### 新增
+
+- **开环负载（`run --arrival-rate RPS --arrival-seed N`）**：按泊松到达率
+  派发（间隔用逆 CDF `-ln(1-U)/rate` 生成，固定种子可复现；不用
+  `random.expovariate`——其参数语义在 Python 3.12 前后翻转）。延迟/TTFT
+  从**预定派发时刻**起算（`measure_request(origin_t0=...)`），抓闭环
+  worker 测不出的服务端排队（coordinated omission）；每条记录带
+  `scheduled_lag_ms`（调度→实际派发延迟）区分客户端迟到与服务端排队。
+  开环报告写 `config.load_mode/arrival_rate/arrival_seed`（显式声明才写，
+  闭环报告保持老形状）；参数校验 fail-closed（非有限/非正/bool/字符串
+  一律拒跑）。
+- **gate 负载形态可比性（`_check_load_shape`）**：闭环与开环互比、或
+  到达率不同的开环互比，判不可比（exit 2），不是 FAIL 也不是通过；
+  缺键老报告按 closed-loop 读，与全部历史报告兼容；未知 load_mode
+  取值同样判不可比。种子不同可比（只是调度的另一次实现）。
+- **`demo --open-loop`**：串行假端点（服务率 10 req/s）上闭环 c=4 与
+  开环 40rps 对照，2026-12-16 实测 TTFT p95 406ms vs 1644ms（4.0×，
+  差额全是排队）；`fake_server.start_serial_fake_server` 供测试/演示复用。
+
+### 边界（不声称）
+
+- `scan` 子命令仍是闭环多级扫描；开环目前只在 `run`。
+- 开环 `duration_s` 含客户端排空尾巴，吞吐口径与闭环同为整轮墙钟，
+  对比请看延迟/TTFT 分布。
+- 开环时 `--concurrency` 不进执行（连接上限=全部请求）但仍如实记录；
+  两份开环报告请用同一 `--concurrency` 复跑，否则按可比性键判不可比。
+
 ## [0.5.0] - 2026-12-11
 
 ### 新增

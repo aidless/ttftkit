@@ -151,7 +151,7 @@ def _validate_rules(rules, baseline, candidate) -> dict:
 # 缺省 {} = 未声明；老报告没有这个键时读成 {}，仍与同为 {} 的一侧可比。
 INVARIANCE_CONFIG_KEYS = ("protocol", "model", "max_tokens", "prompt_sha256",
                           "server_env")
-_CONFIG_KEY_DEFAULTS: dict[str, object] = {"server_env": {}}
+_CONFIG_KEY_DEFAULTS: dict[str, object] = {"server_env": {}, "load_mode": "closed-loop"}
 
 
 def _config_value(report: dict, key: str):
@@ -356,6 +356,38 @@ def _check_stability(candidate: dict, baseline: dict, max_rate: float) -> tuple[
     }, len(diverged), len(cand_out)
 
 
+def _check_load_shape(candidate: dict, baseline: dict, metric: str) -> None:
+    """负载形态可比性：闭环与开环是两个不同的实验（coordinated omission），
+    延迟数字不可互比；开环之间到达率必须一致（种子可不同，那只是调度的
+    另一次实现）。缺 load_mode 键的老报告读成 closed-loop（与引入该键
+    之前的全部历史报告兼容）；未知的 load_mode 取值直接判不可比。
+    """
+    cand_mode = _config_value(candidate, "load_mode")
+    base_mode = _config_value(baseline, "load_mode")
+    for label, mode in (("candidate", cand_mode), ("baseline", base_mode)):
+        if mode not in ("closed-loop", "open-loop"):
+            raise _ConfigError(
+                f"{label} config has unknown load_mode {mode!r} (cannot compare for {metric})"
+            )
+    if cand_mode != base_mode:
+        raise _ConfigError(
+            f"measurements are not comparable for {metric}: "
+            f"load_mode {base_mode!r} (baseline) vs {cand_mode!r} (candidate) differ"
+        )
+    if cand_mode == "open-loop":
+        cand_rate = _config_value(candidate, "arrival_rate")
+        base_rate = _config_value(baseline, "arrival_rate")
+        if cand_rate is _MISSING or base_rate is _MISSING:
+            raise _ConfigError(
+                f"open-loop report missing arrival_rate (cannot compare for {metric})"
+            )
+        if cand_rate != base_rate:
+            raise _ConfigError(
+                f"measurements are not comparable for {metric}: "
+                f"arrival_rate {base_rate!r} (baseline) vs {cand_rate!r} (candidate) differ"
+            )
+
+
 def _check_comparable(candidate: dict, baseline: dict, metric: str) -> None:
     """相对比较要求两次测量的协议指纹完全一致，否则不是同一个实验。"""
     for label, report in (("baseline", baseline), ("candidate", candidate)):
@@ -367,6 +399,7 @@ def _check_comparable(candidate: dict, baseline: dict, metric: str) -> None:
     differing = [k for k in CONFIG_KEYS if candidate["config"][k] != baseline["config"][k]]
     if differing:
         raise _ConfigError(f"measurements are not comparable for {metric}: {differing} differ")
+    _check_load_shape(candidate, baseline, metric)
 
 
 def _lookup(summary: dict, path: str):

@@ -59,7 +59,7 @@ summary 里三个标量（`mem_used_peak_mb` / `mem_used_delta_mb` / `gpu_util_p
 
 ## v0.5：更真实的负载
 
-- 到达率驱动（poisson）替代固定 worker 闭环，与线上流量形状对齐。
+- ✅ 到达率驱动（poisson 开环，v0.6.0 已实现，见 README「开环负载」节）与线上流量形状对齐；与闭环结果互比被 gate 判不可比。剩余：数据集驱动的输入长度分布、多轮对话场景、多进程客户端（见下）。
 - 数据集驱动的输入长度分布（sharegpt / 内部日志），报告里记录长度分布摘要而不是单条 prompt。
 - 多轮对话场景（前缀复用对 KV cache 命中率影响很大），以及 agent 负载的多轮 + 上下文增长形状
   （`papers.md` E4）。

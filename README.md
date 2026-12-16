@@ -127,6 +127,33 @@ ttftkit 刻意做小：**只测一个端点、只做闭环并发、只输出可�
 
 策略写法与取舍见 [`docs/gate.md`](docs/gate.md)。
 
+## 开环负载（v0.6）：按到达率派发，看见闭环测不出的排队
+
+闭环下 worker 必须等上一请求完成才发下一个——服务端一旦排队，客户端
+自动降速，量到的延迟只是「被限速后的延迟」（coordinated omission）。
+开环按与完成无关的泊松到达时刻派发，延迟/TTFT 从**预定派发时刻**起算，
+队列原形毕露：
+
+```bash
+ttftkit run --endpoint http://127.0.0.1:8000/v1/chat/completions --model <model> \
+  --requests 200 --arrival-rate 40 --arrival-seed 0
+# 离线对照演示（串行假端点，服务率 10 req/s）：同一端点闭环 TTFT p95 406ms、
+# 开环 40rps TTFT p95 1644ms（4.0×，差额全是排队）——
+ttftkit demo --open-loop
+```
+
+- 每条记录带 `scheduled_lag_ms`（调度时刻→实际派发的延迟，证明膨胀来自
+  服务端排队而不是客户端没跟上）；闭环记录该字段为 `null`。
+- 开环报告 `config` 多三个键（`load_mode`/`arrival_rate`/`arrival_seed`，
+  显式声明才写）；闭环报告保持老形状。**闭环与开环互比判不可比
+  （gate exit 2，不是 FAIL）**，开环之间到达率不同同样不可比；种子可不同。
+- 开环时 `--concurrency` 不进执行（连接上限放宽到全部请求），但仍如实
+  记录在 config：两份开环报告请用同一 `--concurrency` 复跑。
+- `duration_s` 含客户端排空（drain）尾巴，token 吞吐分母是整轮墙钟
+  （与闭环同口径），开环对比请看 TTFT/延迟分布而不是吞吐。
+- 复算：`python3 -m pytest tests/test_runner_open_loop.py tests/test_gate_load_shape.py -q`；
+  演示数字为桩延迟（串行 100ms/请求）的实测复现，不是真实模型性能。
+
 ## SLO 负载扫描（v0.3）
 
 「满负载下多少 tok/s」是个容易误导人的数：牺牲延迟换来的吞吐也会被算进去。`scan` 反过来问——**在延迟/错误率约束下，能撑到多少负载**（SLO-qualified goodput，见 [`docs/papers.md`](docs/papers.md) C1）。
