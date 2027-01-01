@@ -774,8 +774,8 @@ CASES = [
         "M63 缺键不回落 → 老报告（无 server_env）被判成与自身不可比",
         [
             ("src/ttftkit/gate.py",
-             '_CONFIG_KEY_DEFAULTS: dict[str, object] = {"server_env": {}}',
-             '_CONFIG_KEY_DEFAULTS: dict[str, object] = {}'),
+             '_CONFIG_KEY_DEFAULTS: dict[str, object] = {"server_env": {}, "load_mode": "closed-loop"}',
+             '_CONFIG_KEY_DEFAULTS: dict[str, object] = {"load_mode": "closed-loop"}'),
         ],
         "tests/test_gate_server_env.py::Testinvariance闸的server_env::test_老报告都没有该键_仍可比 "
         "tests/test_gate_server_env.py::Testinvariance闸的server_env::test_显式空声明与缺键等价",
