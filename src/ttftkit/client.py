@@ -46,6 +46,7 @@ async def measure_request(
     timeout_s: float = 60.0,
     path: str = DEFAULT_PATH,
     capture_text: bool = False,
+    origin_t0: float | None = None,
 ) -> RequestRecord:
     """发一次流式请求并记录计时。
 
@@ -54,8 +55,13 @@ async def measure_request(
     整请求总时限用 `asyncio.wait_for` 兜底：httpx 的 timeout 是「单次读超时」，
     每收到一块就重置，服务端若慢速滴流且**永不发换行**，`aiter_lines()` 不会产出任何行，
     循环里的 deadline 检查永远执行不到——只有外层的总预算能拦住这种挂起。
+
+    `origin_t0`（开环负载专用）：延迟/TTFT 从**预定派发时刻**起算，而不是
+    协程真正跑到这里的时刻——否则客户端一旦落后于调度，排队时间会被测量
+    起点吞掉（coordinated omission）。总超时预算仍从实际派发开始计
+    （wait_for 在这里启动），不会因为调度滞后而把请求提前杀掉。
     """
-    t0 = time.perf_counter()
+    t0 = origin_t0 if origin_t0 is not None else time.perf_counter()
     try:
         return await asyncio.wait_for(
             _measure_once(client, payload, index=index, t0=t0, timeout_s=timeout_s,
