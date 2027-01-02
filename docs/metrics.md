@@ -129,8 +129,8 @@ ttftkit 是单进程 asyncio 客户端，所以**压测机自己也会排队**�
 
 ## 10. 不声称的东西
 
-- 不声称测到了 GPU **计算**利用率：v0.2 采的 `utilization.gpu` 是采样窗口内的繁忙比例，**单个数压掉了「在算什么」**（decode 的小行 GEMM 填不满 SM，见 `docs/papers.md` A3）。要判效率得看 profiler 计数器，不是这一个数。
-- 不声称客户端 lag 只来自 ttftkit：同一台机器上别的进程也在抢 CPU（这是「上界」的另一半）。
-- 不声称 TPOT 等于逐 token ITL（块内 token 时间不可拆）。
-- 不声称闭环并发等于线上流量（线上是到达率驱动；闭环读数回答「K 并发下」，开环 `--arrival-rate` 读数回答「R req/s 到达下」，两者不可互比——gate 对形态不同或到达率不同的报告对判 exit 2）。
-- 不声称跨机器、跨驱动版本的绝对值可比（只做同环境回归）。
+- 不声称 TPOT 等于逐 token ITL。块内 token 时间拆不开；`completion_tokens` 是服务端说的，报大时 TPOT 会变好看。见 [`FAILURE_MODES.md`](FAILURE_MODES.md)。
+- 不声称报告里有墙钟。`started_at` 是 `perf_counter`。
+- 不声称闭环并发等于线上流量。线上是到达率驱动，ttftkit 是固定 worker 闭环。
+- 不声称跨机器、跨驱动版本的绝对值可比。只做同环境回归，而且 `profile` 是调用者自己填的。
+- v0.2 能轮询显存和 GPU 利用率，但本仓库没有真卡读数。轮询也不是 profiler，间隔里的尖峰可以不出现。

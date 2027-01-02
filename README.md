@@ -1,299 +1,121 @@
 # ttftkit
 
-[![CI](https://github.com/aidless/ttftkit/actions/workflows/ci.yml/badge.svg)](https://github.com/aidless/ttftkit/actions/workflows/ci.yml)
+推理服务变慢时，缺的不是又一个压测器，而是「这次慢了多少、慢到什么程度不许发」的可复核判定。
+ttftkit 对一个 OpenAI 兼容端点测量 TTFT、TPOT、吞吐和错误率，把策略文件变成退出码 0 / 1 / 2。
+退出码 0 只表示这份报告满足策略里写明的规则；它不证明模型快、生产 SLO 成立，或服务端报的 token 数是真的。
 
-对 OpenAI 兼容推理端点做**可回归的性能测量**：TTFT / TPOT / 吞吐 / 稳定性 → JSON + Markdown 报告 → **发布门禁**（退出码 0/1/2，可直接接 CI）。
-
-压测器不缺，缺的是「这次比上次慢了多少、慢到什么程度不许发」的**准入判定**。ttftkit 只做这件事，并且把每个数字的口径写在代码和文档里。
-
-v0.2 加了两块：**GPU 显存/利用率采样**（`--gpu auto|none|command`，验收标准是「注入已知泄漏必须看得见单调上涨」）与**影子门禁**（先在 CI 里只留读数、不拦人，观察误报后再收紧）。想按 JD 一条条练，见 [`docs/labs.md`](docs/labs.md)。
+本仓库没有 PyPI 发布，也没有下载量或徽章。安装只针对这份检出：
 
 ```bash
-pip install ttftkit       # PyPI（当前版本见 CHANGELOG 发布状态）
-pip install -e .          # 或：git clone 后装源码版
-ttftkit run --endpoint http://127.0.0.1:8000/v1/chat/completions \
-    --model Qwen/Qwen2.5-7B-Instruct --requests 32 --concurrency 8 \
-    --max-tokens 128 --profile rtx4090-vllm-0.6.3 --output results/run.json
-ttftkit gate results/run.json --policy configs/policy.json --baseline baselines/main.json
+python3 -m pip install -e '.[dev]'
 ```
 
-没有 GPU 或本地模型时，先用假端点把 run → gate 全链跑通。装好 0.4.1 后一条命令即可
-（假端点在进程内启动，两轮 run + gate，报告写 `results/demo/`，退出码与 gate 一致）：
+## 绿灯不证明什么
+
+TTFT / TPOT 门禁通过，**不能**推出下面任何一条。机制和仍开着的洞写在 [`docs/FAILURE_MODES.md`](docs/FAILURE_MODES.md)。
+
+- 不是引擎内部的 prefill 时间。TTFT 从客户端发请求前算到首个非空 `delta.content`，含连接、排队和网络。
+- 不是逐 token 的 ITL。TPOT = `decode_ms / (completion_tokens − 1)`，分母是服务端 `usage`，不是 SSE 块数。
+- 不证明服务端的 `usage` 是真的。token 数报大，TPOT 会变小、吞吐会变高，门禁照样可以绿。
+- 不证明这次测量发生在什么时候。报告里没有墙钟；`started_at` 是 `perf_counter`。
+- 不证明 `summary` 是从 `records` 算出来的。门禁读 summary，不重算记录。
+- 不证明和基线比过。只有策略里的 `regressions` 才会用基线的数字。`configs/policy.json` 只有 `limits`，传了 `--baseline` 也不比较。
+- 不是线上流量。负载是固定 worker 的闭环并发，不是到达率。
+- 不是 GPU 结论。仓库里没有一份真卡采样；`--gpu` 的验收用的是假采样器。
+- 不是模型质量，也不是跨机器的排名。
+- CI 里 `shadow-gate` 作业变绿，也不等于策略通过。该作业不带 `--strict`，脚本在 FAIL 时仍返回 0；它只检查「打印过逐条读数、输入读得动」。
+
+## 两条路径
+
+### 离线（CI 跑的就是这条，不需要模型）
+
+测试在 `127.0.0.1` 上起一个进程内的 SSE 假服务（`tests/conftest.py`），不连接 Ollama / vLLM。
 
 ```bash
-ttftkit demo
-# 预期：两次 run 成功 4/4、gate 三项 PASS、退出码 0（2026-12-11 实测；TTFT/吞吐为桩延迟，不是模型性能）
+python3 -m pytest -q
+python3 -m ruff check src tests scripts
+python3 scripts/red_check.py
+python3 scripts/shadow_gate.py --report baselines/run1.json \
+  --baseline baselines/main.json --policy configs/policy.baseline.json --strict
 ```
 
-也可以手动分三步（与 demo 内部是同一个假端点）：
+`pytest`、`ruff`、`red_check` 不需要网络上的推理服务。`shadow_gate` 读的是仓库里已有的 JSON。不带 `--strict` 时，脚本在规则失败时也返回 0。
+
+### 在线（要你自己先起一个 OpenAI 兼容服务）
+
+CI 不会启动 vLLM 或 Ollama。下面的命令只有在 `$ENDPOINT` 已经在听的时候才有意义。
 
 ```bash
-python3 scripts/fake_openai_server.py --port 8123 &   # 固定延迟的假 SSE 端点
-ttftkit run --endpoint http://127.0.0.1:8123/v1/chat/completions \
-    --model fake-offline --requests 4 --concurrency 2 --max-tokens 5 \
-    --output results/fake1.json
-ttftkit run --endpoint http://127.0.0.1:8123/v1/chat/completions \
-    --model fake-offline --requests 4 --concurrency 2 --max-tokens 5 \
-    --output results/fake2.json
-ttftkit gate results/fake2.json --policy configs/policy.json --baseline results/fake1.json
-# 预期：两次 run 成功 4/4 且退出码 0；gate 三项 PASS、退出码 0（2026-12-11 实测）
+python3 -m ttftkit run --endpoint "$ENDPOINT" --model "$MODEL" \
+  --requests 8 --concurrency 1 --max-tokens 16 --gpu none \
+  --profile "$PROFILE" --output results/run.json
+# 绝对上限。configs/policy.json 的 1000 / 100 是未校准的示例，不是 baselines/ 推出来的。
+python3 -m ttftkit gate results/run.json --policy configs/policy.json
 ```
 
-假端点的数字只是它写死的延迟（首 token 约 60 ms），证明链路可用，不代表任何模型性能。
+相对基线要用 `configs/policy.baseline.json`，而且候选报告的 `protocol / model / concurrency / max_tokens / requests / prompt_sha256 / profile` 必须和基线完全一致，否则退出码是 2。`baselines/main.json` 只和同目录那 5 次 CPU 跑法是同一个实验。拿一份别的模型、别的并发去配这份基线，比的不是同一次实验。
 
-> **结论索引：见 [docs/FINDINGS.md](docs/FINDINGS.md)** —— 每条实测结论（F1–F7）+ 数字 + 证据文件 + 复现命令，含三条「不要这样引用」的坑（flag=0 的分叉不是缺陷、8 条 query 的 3/8 不是总体率、n<20 的 p99 不是分位数）。
+## OBSERVED 与 inferred
 
-## 为什么不用现成的
-
-| 工具 | 强项 | ttftkit 的定位 |
+| 说法 | 标签 | 依据 |
 | --- | --- | --- |
-| `vllm bench serve` | 打满单机吞吐，指标全 | 引擎自带，换 SGLang/TGI 就要换一套命令 |
-| `aiperf` / `genai-perf` | 大规模、贴近生产流量 | 重；判定仍要自己写脚本 |
-| `llmperf` | 简单可用 | 无基线对比、无门禁语义 |
+| 退出码 0 / 1 / 2 的分支、缺指标不当 0、空策略是配置错误 | OBSERVED | `src/ttftkit/gate.py` 与 `tests/test_gate*.py`；回退由 `scripts/red_check.py` 抽查 |
+| `baselines/run1.json`–`run5.json` 的表内数字；`main.json` 与 TTFT p50 中位那一次相同 | OBSERVED | 文件在仓库里；`tests/test_doc_drift.py` 重算，不另抄一份数 |
+| `results/smoke-ollama.json` 的 TTFT p50 **84.61**、TPOT 均值 **40.72**、吞吐 **23.25** | OBSERVED | 同一文件的 `summary`。该文件无 `hardware` 键，summary 也没有后来补上的三个显存字段（当前 `summarize()` 会把它们写成 `null`） |
+| 上述 JSON 的 `summary` 与 `records` 一致 | OBSERVED | `test_checked_in_summaries_match_records` 用当前公式重算 |
+| 采集机是 Ryzen 7 5800H、14 GiB、无 GPU、Ollama 0.33.3、日期 2026-10-31 | inferred（作者记录） | 这些字段不在 JSON 里。JSON 里有的是 `config.model = qwen2.5-coder:0.5b`、`config.profile` 那串名字、`config.hardware = "none"`。CI 不重跑 Ollama |
+| 生态文档里的 star / license | OBSERVED 快照 | [`docs/ecosystem.md`](docs/ecosystem.md) 写明核实日 2026-10-31。不是 ttftkit 的采用量，这次也没有重拉 |
+| `tests/test_hardware.py` 里的 RTX 3060 字符串 | 手写夹具 | 不是 nvidia-smi 日志，也不是性能数字 |
 
-ttftkit 刻意做小：**只测一个端点、只做闭环并发、只输出可比对的报告**，然后把「能不能发」变成退出码。生态地图见 [`docs/ecosystem.md`](docs/ecosystem.md)。
+5 次基线里 TTFT p95 极差 **143.3%**、p50 **37.8%**、token 吞吐 **46.6%**（定义在 [`baselines/README.md`](baselines/README.md)）。所以 `configs/policy.baseline.json` 的相对容差是 50%–60%：通过只说明落在这次 CPU 小样本的噪声里，不说明服务快。`tests/test_baseline_policy.py` 检查这 5 份报告相对该策略为退出码 0，并把人为放大的 TTFT、腰斩的吞吐、以及一次失败请求判为 1。
 
-## 指标口径（容易测错的地方）
+## 指标口径
 
 | 指标 | 定义 | 坑 |
 | --- | --- | --- |
-| TTFT | 发出请求 → 首个非空 `delta.content` 事件 | 包含连接、排队、prefill；不是纯 prefill 时间 |
-| TPOT | `decode_ms / (completion_tokens − 1)` | 用服务端 `usage` 的 token 数，**不是 SSE 块数**；缺 usage 时是 `null`，不是 0 |
-| token 吞吐 | `Σ completion_tokens / 测量墙钟时长` | 分母是墙钟，不是各请求延迟之和；任一成功请求缺计数则整体 `null` |
-| 错误率 | 失败请求 / 全部请求 | 失败请求不参与延迟统计，但**一定要进分母** |
-| 稳定性 | `latency_ms.cv`、`degradation_ratio`（后 1/4 ÷ 前 1/4 延迟） | 后者专抓跑久了变慢（显存泄漏、KV 碎片、降频） |
-| 显存增长 | `mem_used_peak_mb − mem_used_baseline_mb` | 没采到样时是 `null`，**不是 0**；`0 MB` 会被读成「测到了、没占显存」 |
-| 客户端 lag | 测量窗口内事件循环的唤醒延迟 p50/p95/max | 单进程 asyncio 客户端的**自身排队**会混进 TTFT/TPOT；它是「测量上界」的证据，不是服务端性能 |
-| 分位数置信区间 | p50/p95 的 percentile bootstrap 95% 区间（种子固定 0） | 样本 < 20 条时给 `null`；8 条记录的 p95 其实就是最大值，套区间是假精确 |
+| TTFT | 发出请求 → 首个非空 `delta.content` | 含连接、排队、prefill；不是纯 prefill |
+| TPOT | `decode_ms / (completion_tokens − 1)` | 用服务端 `usage`；缺 usage、少于 2 个 token、或只有 1 个内容事件时是 `null`，不是 0，也不用块数顶上 |
+| token 吞吐 | `Σ completion_tokens / 测量墙钟` | 分母是墙钟，不是延迟之和；任一成功请求缺计数则整体 `null` |
+| 错误率 | 失败请求 / 全部请求 | 失败请求不进延迟分布，但留在分母里 |
+| 稳定性 | `latency_ms.cv`；`degradation_ratio` = 后 1/4 ÷ 前 1/4 延迟 | 后者要至少 4 个成功请求，否则 `null`。它和「机器当时很忙」混在一起 |
+| 显存增长 | `mem_used_peak_mb − mem_used_baseline_mb` | 没采到是 `null`，不是 0 |
 
-一个 SSE 块可能含多个 token，所以块间隔只作为传输层观测记录（`chunk_gap_ms`），**不叫 ITL**。详细推导与对齐说明见 [`docs/metrics.md`](docs/metrics.md)。
+一个 SSE 块可以含多个 token。块间隔记在 `chunk_gap_ms`，不叫 ITL。推导在 [`docs/metrics.md`](docs/metrics.md)。
 
 ## 门禁
-
-策略文件支持三种规则，可同时使用：
 
 ```json
 {
   "limits":      { "ttft_ms.p95": 800, "tpot_ms.p95": 60, "error_rate": 0.0 },
-  "regressions": { "ttft_ms.p95": 10, "output_tokens_per_s": 5 },
-  "invariance":  { "against_baseline": true }
+  "regressions": { "ttft_ms.p95": 10, "output_tokens_per_s": 5 }
 }
 ```
 
-- `limits`：绝对上限/下限，越界即 FAIL。
-- `regressions`：相对基线允许的退化百分比（延迟类越小越好、吞吐类越大越好，方向内置）。
-- `invariance`（batch 不变性，v0.4）：要求 `--baseline`，candidate 与 baseline 两份报告的捕获输出**逐字节一致**。基准跑 `concurrency=1`，候选跑目标 batch；跑基准/候选时都要 `capture_outputs=True`（报告里才有 `outputs`）。可比性只要求 `protocol / model / max_tokens / prompt_sha256` 一致——`concurrency / requests` 是 batch 形态本身，允许不同。任何一侧缺 `outputs` 都是「没测」（`2`），不是通过。
+上面这段是规则的形状，**不是**本仓库的校准结果。校准过的那份是 `configs/policy.baseline.json`，只适用于上面那 5 次 CPU 跑法。
 
-> **实弹判决（2026-11-10）**：RTX 3060 6GB / vLLM 0.33.0 / Qwen3-4B-AWQ，c=1 与 c=16 的 8/8 输出逐字节一致（贪心解码口径），闸 PASS。判决书与原始报告见 [results/invariance-2026-11-10/](results/invariance-2026-11-10/verdict.md)，复现脚本 [scripts/invariance_run.py](scripts/invariance_run.py)。
+- `limits`：延迟和错误率是上限，吞吐类是下限。
+- `regressions`：相对基线允许的退化百分比。延迟类越小越好，吞吐类越大越好。
+- 退出码：`0` 通过（可以带 WARN）｜`1` 规则不通过、失败数超预算、或缺指标｜`2` 策略或报告无效，或两次测量不可比。
+- 缺指标、`NaN`、`inf`、字符串、布尔：不通过。空策略、未知指标名：退出码 2。
+- 失败预算默认是 0。要放行偶发失败，必须把 `limits.error_rate` 写出来。
 
-> **采样解码支持（v0.3.0 后）**：`run` 新增 `--temperature/--top-p/--seed`（默认 temperature=0 贪心，与历史行为一致）。采样参数进报告 `config`，gate 的可比性检查会把「不同采样参数」的报告判为不可比——不同解码路径的报告放一起比延迟是假比较。
+细节在 [`docs/gate.md`](docs/gate.md)。显存采样的边界在 [`docs/hardware.md`](docs/hardware.md)：设备级轮询，同卡上别的进程会混进 `delta`，间隔内的尖峰可以漏掉。真卡读数还没有进这个仓库。
 
-> **stability 规则（采样解码分布稳定性）**：`{"stability": {"against_baseline": true, "max_divergence_rate": 0.2}}`。采样解码（temperature>0）下连续批处理的浮点噪声会被采样放大，逐字节一致（invariance）是错误预期；stability 改判**分歧率**——candidate 与 baseline 输出不一致的占比 ≤ 上限（0.0 退化为硬一致）。可比性键比 invariance 多三个采样参数（temperature/top_p/seed）。实测依据：贪心 8/8 逐字节一致 vs 采样 0.7+seed 7/8 一致（index=2 第 46 token 分叉），见 [results/invariance-2026-11-10/verdict-sampled.md](results/invariance-2026-11-10/verdict-sampled.md)。
->
-> **stability 口径 caveat（单 prompt 复制）**：单 prompt × 单 seed 的 N 个请求是同一 query 的 N 份拷贝（实测 8 条输出全同），此时 divergence_rate 的分母是 batch 槽位数、不是独立 query——量的是「槽位对同一 fork 点的翻与不翻」。要测 query 级分歧率，用 `run_benchmark(prompts=[...])`（每请求独立 prompt，seed+i 独立种子），config 的 `prompt_sha256` 变为逐请求哈希串联，可比性检查照常生效。查询级三次独立跑（带 tag 留档，同一组 8 条 prompt）稳定读数：c=4 分歧 3/8=0.375、c=16 分歧 4/8=0.500，且 c=1 baseline 跨跑 8/8 逐字节可复现；翻转集中在固定 query（c=4 的 0/2/3、c=16 的 0/2/3/4 每跑必翻），说明是 query 自身的近并列 fork 点被 batch 放大，不是随机噪声。两种口径（槽位拷贝 vs 独立 query）量纲不同，不可相减。见 [verdict-queries-multirun.md](results/invariance-2026-11-10/verdict-queries-multirun.md)。
->
-> **服务端配置声明 `server_env`（2026-11-17）**：`VLLM_BATCH_INVARIANT`（vLLM 文档
-> [docs/features/batch_invariance.md](https://github.com/vllm-project/vllm/blob/main/docs/features/batch_invariance.md)）
-> 直接改写「batch 改变输出」的语义——**flag=0（默认）时那是设计行为，flag=1 时才承诺
-> 输出与 batch 大小/顺序无关**。因此服务端配置必须进可比性键：`run --server-env VLLM_BATCH_INVARIANT=1`
-> 写进报告 `config.server_env`，invariance / stability 两侧声明不同即判**不可比（退出码 2）**。
-> 不声明保持缺键（=未声明），与同为未声明的一侧可比；`server_env: {}` 与缺键等价。
-> 少了这一项，闸会把「配置不同」误判成「实现违反不变性」——方向最坏的误判（编排/实验噪声被读成缺陷）。
+## 计数
 
-> **40 条独立 query × 两个 flag 值实测（2026-11-17）**：`VLLM_BATCH_INVARIANT=0`（默认）下
-> c=4 与 c=16 各 2/40 = 0.050（Wilson [0.014, 0.165]）；`=1` 下两组都是 **0/40**（上界 **0.088** < 0.2）——
-> 决定性 PASS，即 vLLM 文档承诺的 batch 不变性在**消费级 Ampere（sm_86，不在 tuned matmul 表里）+ AWQ +
-> `--enforce-eager`** 这个上游没测过的组合上仍然成立。代价实测：TPOT 约 2.7×（61→175 ms）、
-> 吞吐 −58~−63%、TTFT 基本不变、整轮墙钟 2.6×。**同时登记一次预注册未命中**：跑前按 8 条 query 的
-> 3/8 外推期望 15/40 `FAIL_DECISIVE`，实测 2/40 方向相反——8 样本点估计不可外推，判据没改、读数照写。
-> 见 [verdict-queries40-pair.md](results/invariance-2026-11-10/verdict-queries40-pair.md)。
+`tests/test_doc_drift.py` 用源码和 JSON 复核下表。改了测试、CI 或基线数字而不改这里，测试会失败。
 
-> **stability 功效见证**：n=8 时即便 0/8 分歧，Wilson 95% 上界仍有 0.324 > 上限 0.2，PASS 不是「rate ≤ 上限」的证据。gate 在 PASS 且上界超过上限时自动附一条 kind=power 见证检查（不改判决），并给出零分歧下把上界压到限内所需的样本数（0.2 档为 n≥16 条**不同** query）。反向亦然：3/8 的 Wilson 下界 0.137 ≤ 0.2，FAIL 也不必然是总体超限；见证只挂 PASS 是 fail-closed 取舍（PASS 放行部署才是危险方向）。重复跑同一组 8 条 query 不能把分母乘 3。要机械判定某个分歧率上限，先铺够独立 prompt。
->
-> **p99_basis**：分布节点（count<20）带 `"p99_basis": "max"`——此时 p99 由末位 1–2 个样本主导，不是可分位估计，数值也未必等于 max（canonical runD 实测 8 样本 p99=123.7 而 max=123.9；另一次 p99/max≈583 把 c=4 判得比 c=16 还慢）。gate 对引用 `*.p99` 的上限规则自动附一条 basis 见证检查（不改判决），延迟结论请引 p50。
-
-> **采样不变性实弹（2026-11-10）**：temperature=0.7 + seed=1234 下 c=1 vs c=16 **7/8 一致、index=2 在第 46 个 token 分叉**——采样解码下 batch 不变性不成立（浮点归约顺序随批形态变化，采样把微小 logits 差异放大成分叉）。贪心 8/8 一致 vs 采样 7/8：invariance 闸适用边界=temperature=0；采样解码要用分布稳定性判据（未实现，见 [results/invariance-2026-11-10/verdict-sampled.md](results/invariance-2026-11-10/verdict-sampled.md)）。
-- 退出码：`0` 通过（可能带 WARN 贴边提示）｜`1` 有规则不通过、失败数超过预算（默认 0）、或缺指标｜`2` 策略/报告无效，或两次测量不可比。
-
-**fail-closed 的地方**（这些都是踩过的坑，不是设计洁癖）：
-
-- 指标缺失、`NaN`、`inf`、字符串 `"100"`、布尔 `true` → 不通过，绝不当 0 或当通过。
-- 空策略 `{}`、未知指标名（拼错）→ 配置错误（`2`），否则等于什么也没检查。
-- 相对比较要求 `protocol / model / concurrency / max_tokens / requests / prompt_sha256 / profile` 完全一致，否则两次不是同一个实验。
-- 报告里 `requests` 为 0 或 `successful_requests > requests` → 无证据可判。
-- 分布指标的 `count` 少于成功请求数（例如一半请求缺 usage 导致 TPOT 只算了一半）→ 不通过。
-- **基线也要可判定**：baseline 缺 `successful_requests`、`requests=0`、或分布 `count` 不可用 → 配置错误（`2`），不能拿 1 个样本当基准。
-- 失败预算：默认任何失败都拦；若策略写了 `limits.error_rate`，则按该预算判定（预算内的小比例失败放行）。
-
-策略写法与取舍见 [`docs/gate.md`](docs/gate.md)。
-
-## 开环负载（v0.6）：按到达率派发，看见闭环测不出的排队
-
-闭环下 worker 必须等上一请求完成才发下一个——服务端一旦排队，客户端
-自动降速，量到的延迟只是「被限速后的延迟」（coordinated omission）。
-开环按与完成无关的泊松到达时刻派发，延迟/TTFT 从**预定派发时刻**起算，
-队列原形毕露：
-
-```bash
-ttftkit run --endpoint http://127.0.0.1:8000/v1/chat/completions --model <model> \
-  --requests 200 --arrival-rate 40 --arrival-seed 0
-# 离线对照演示（串行假端点，服务率 10 req/s）：同一端点闭环 TTFT p95 406ms、
-# 开环 40rps TTFT p95 1644ms（4.0×，差额全是排队）——
-ttftkit demo --open-loop
-```
-
-- 每条记录带 `scheduled_lag_ms`（调度时刻→实际派发的延迟，证明膨胀来自
-  服务端排队而不是客户端没跟上）；闭环记录该字段为 `null`。
-- 开环报告 `config` 多三个键（`load_mode`/`arrival_rate`/`arrival_seed`，
-  显式声明才写）；闭环报告保持老形状。**闭环与开环互比判不可比
-  （gate exit 2，不是 FAIL）**，开环之间到达率不同同样不可比；种子可不同。
-- 开环时 `--concurrency` 不进执行（连接上限放宽到全部请求），但仍如实
-  记录在 config：两份开环报告请用同一 `--concurrency` 复跑。
-- `duration_s` 含客户端排空（drain）尾巴，token 吞吐分母是整轮墙钟
-  （与闭环同口径），开环对比请看 TTFT/延迟分布而不是吞吐。
-- 复算：`python3 -m pytest tests/test_runner_open_loop.py tests/test_gate_load_shape.py -q`；
-  演示数字为桩延迟（串行 100ms/请求）的实测复现，不是真实模型性能。
-
-## SLO 负载扫描（v0.3）
-
-「满负载下多少 tok/s」是个容易误导人的数：牺牲延迟换来的吞吐也会被算进去。`scan` 反过来问——**在延迟/错误率约束下，能撑到多少负载**（SLO-qualified goodput，见 [`docs/papers.md`](docs/papers.md) C1）。
-
-```bash
-ttftkit scan --endpoint http://127.0.0.1:8000/v1/chat/completions --model Qwen/Qwen2.5-7B-Instruct \
-    --levels 1,2,4,8,16 --slo-ttft 800 --slo-tpot 60 --slo-error-rate 0.0 \
-    --requests 16 --max-tokens 128 --profile rtx4090-vllm-0.6.3 --output results/scan.json
-```
-
-输出：逐级一行（并发 / 是否满足 / req/s / tok/s / TTFT p95 / TPOT p95 / 违反了哪条），加一句「满足 SLO 的最高负载」。三条纪律：
-
-1. **违反的那一级留在报告里**（`stopped_at` + `violations`）——只报好看的数字等于自欺。
-2. **一级违反即停**，继续往上扫只会把超时和崩溃混进数据。
-3. **没有证据不算通过**：某一级缺 p95（`null`）记为「不满足」，不当作默认达标。
-
-`scan` 报告**不能直接过门禁**（`kind: "scan"` → 退出码 `2`）：它是多级聚合，请挑一级的 `levels[i].summary` 当单次测量再判。
-
-## 显存与 GPU 采样（v0.2）
-
-```bash
-# auto：探测 nvidia-smi → rocm-smi，都没有就不采样（报告里明写「未采样」）
-ttftkit run --endpoint ... --model ... --gpu auto
-# 自定义采样命令（stdout 须是 nvidia-smi 的 CSV 格式）
-ttftkit run --endpoint ... --model ... --gpu command \
-    --gpu-command "nvidia-smi --query-gpu=name,driver_version,memory.total,memory.used,utilization.gpu --format=csv,noheader,nounits"
-```
-
-报告新增 `hardware` 段（来源、设备、驱动、`mem_used_baseline_mb` / `mem_used_peak_mb` / `mem_used_delta_mb`、峰值利用率、采样次数与错误数），
-summary 里对应三个标量，可直接写进门禁：
-
-```json
-{ "limits": { "mem_used_delta_mb": 512 }, "regressions": { "mem_used_peak_mb": 10 } }
-```
-
-显存的相对回归要求两侧报告 `config.hardware` 指纹一致（`"设备名/总量MB"`），否则判**不可比**（退出码 `2`）——
-24 GB 卡上的数字不能拿去和 6 GB 卡比。细节、三层验证与边界见 [`docs/hardware.md`](docs/hardware.md)。
-
-## 基线来自实测，不是拍的
-
-`baselines/` 里是同一台机器（Ryzen 5800H、CPU-only、ollama `qwen2.5-coder:0.5b`）连跑 5 次的结果，
-`baselines/main.json` 取其中 TTFT p50 最接近中位数的那一次。5 次之间的自变异写在 [`baselines/README.md`](baselines/README.md)：
-TTFT p95 极差 **143.3%**、p50 37.8%、吞吐 46.6% —— 所以门槛不能按「退化 10% 就拦」拍，`configs/policy.baseline.json` 的阈值就是从这张表推出来的。
-
-CI 里先用**影子模式**（`scripts/shadow_gate.py` 不带 `--strict` 时恒返回 0，只打印逐条 PASS/FAIL/WARN），
-观察一段时间误报率再改 `--strict` 上强制门。
-
-## 接 CI
-
-```yaml
-- name: Benchmark
-  run: |
-    ttftkit run --endpoint "$ENDPOINT" --model "$MODEL" --requests 32 --concurrency 8 \
-        --max-tokens 128 --profile "$PROFILE" --output results/run.json
-- name: Release gate
-  run: ttftkit gate results/run.json --policy configs/policy.json --baseline baselines/main.json
-# 或者先用影子门禁：只记录读数，不阻断
-# SLO 扫描（可选）：只记录，不比绝对值
-- name: SLO scan
-  run: ttftkit scan --endpoint "$ENDPOINT" --model "$MODEL" --levels 1,2,4,8 \
-      --slo-ttft 800 --profile "$PROFILE" --output results/scan.json
-- name: Shadow gate (non-blocking)
-  continue-on-error: true
-  run: python scripts/shadow_gate.py --report results/run.json --baseline baselines/main.json --policy configs/policy.baseline.json
-```
-
-`run` 自身在**有请求失败时返回 1**，所以即使不配 `gate` 也不会把坏结果当成功。`gate` 则按策略里的失败预算判（默认 0，即任何失败都不放行）。
-
-也可以直接用本仓的 GitHub Action（从 action 自身 checkout 安装 ttftkit，版本与 gate 逻辑同源）：
-
-```yaml
-- uses: aidless/ttftkit@v0.5.0
-  with:
-    report: results/run.json
-    policy: configs/policy.json
-    baseline: baselines/main.json   # 可选，相对回归规则需要
-    # fail-on-gate: "false"        # 影子模式：只留读数，不阻断
-```
-
-Action 以 gate 退出码（0 通过 / 1 不通过 / 2 配置错误）结束 step，并把退出码写到 `exit-code` output。
-
-## 一次真实运行（本机 CPU，仅演示链路）
-
-Ryzen 5800H / 无 GPU / ollama `qwen2.5-coder:0.5b`，3 请求、并发 1、`max_tokens=16`：
-
-| 指标 | 值 |
+| 项 | 值 |
 | --- | --- |
-| TTFT p50 | 84.6 ms |
-| TPOT 均值 | 40.7 ms/token |
-| token 吞吐 | 23.25 tok/s |
-| token 计数覆盖率 | 1.0 |
-| 错误率 | 0 |
+| red_check 用例 | 65 |
+| pytest 收集 | 335 |
+| CI jobs | tests, shadow-gate |
+| CI Python | 3.10, 3.12 |
+| red_check 的 CI Python | 3.12 |
 
-这是**链路可用性演示**，不是任何模型的性能结论：样本 3 个、CPU 推理、无 GPU 参与。
+job `tests` 在 3.10 和 3.12 上做 `pip install -e '.[dev]'`、`ruff check src tests scripts`、`pytest`、以及 `pip wheel --no-deps`。`red_check.py` 只在 3.12 跑。job `shadow-gate` 用 Python 3.12、`pip install -e .`（没有 dev 依赖），对 `baselines/run1.json`–`run5.json` 跑影子脚本（策略是 `configs/policy.baseline.json`），并要求输出里至少有一条 `[PASS]` 或 `[FAIL]`。没有发布作业。
 
-> **复算**：上表每个数字都来自 `results/smoke-ollama.json`（schema 里 `summary` 段），
-> 用 `python3 -c "import json;d=json.load(open('results/smoke-ollama.json'));print(d['summary']['ttft_ms']['p50'], d['summary']['tpot_ms']['mean'], d['summary']['output_tokens_per_s'])"`
-> 即可逐项重取（预期 84.61 / 40.72 / 23.25）。触发该次运行的命令见同目录 `results/README.md`。
-> 注意：这是 CPU + 3 样本的一次演示，**不构成任何模型性能结论**。
-
-## 证明什么 / 不证明什么
-
-**证明（全部有源码 + 测试 + 可复算证据支撑）**
-
-- 这套测量与门禁链路**是闭环、可运行、可判定的**：`run` → 报告 → `gate` → 退出码 `0/1/2`，
-  在真实本地 SSE 服务上跑通（`tests/` 含真实本地 SSE 服务用例）。
-- 门禁**fail-closed**：指标缺失/`NaN`/`inf`/字符串/布尔 → 不通过；空策略/未知指标名 → 配置错误(`2`)；
-  相对比较要求协议/模型/并发/token/请求数/prompt 哈希/指纹完全一致，否则不可比。
-- 已知退化**会被拦住**：`scripts/red_check.py` 逐条回退 65 处修复，对应用例全部变红（65/65），
-  证明这些判定不是摆设。
-- **SLO 扫描与客户端污染可判定**：`scan` 违反即停且保留坏级别、`null` 不当通过；`client.lag` 能测到人为阻塞（`time.sleep(0.08)` → `max_ms ≥ 30`），且门禁拒绝「summary 声称 lag 但没有 `client` 块」。
-- 硬件块**自洽且可溯源**：`delta == peak − baseline`、负数/超设备总量 → 配置错误、
-  `config.hardware` 必须等于用块重算的指纹（防改块绕过可比性门禁）。
-- 基线与阈值**来自同机 5 次实测**，不是拍的：`baselines/README.md` 给出 5 次全表 + 复现命令，
-  `tests/test_baseline_policy.py` 验证 5 次真实跨跑全 PASS、人为退化全 FAIL（双向，非装饰）。
-
-**不证明（这些是边界，不要过度解读）**
-
-- **真 GPU 读数尚未实测**：本机没有 NVIDIA 用户态库/设备，采样链路只用假采样器（`scripts/fake_gpu.py` 注入已知泄漏）验证过三层。真卡（nvidia-smi / rocm-smi）读数需要在云 GPU 上跑通再写进本 README，不发布未实测数字。
-- 不构成**任何模型的性能结论**：README 里的演示样本（CPU、3 请求、ollama 0.5b）只证明链路可用，不证明模型快慢。
-- 不做**模型横向比较**：单机、单模型、固定配置，换了配置/机器就不是同一个实验（可比性门禁会判 `2`）。
-- 显存是**设备级 + 轮询**：同卡其他进程的变化会混进 `delta`，间隔内的单次尖峰可能被漏掉（见 [`docs/hardware.md`](docs/hardware.md)）。
-- 闭环固定并发，**不模拟泊松到达或真实流量分布**；要那个用 `aiperf`。
-- TPOT 是**客户端近似**：同一 SSE 块内的 token 时间无法拆分。
-- 客户端 lag 只是**上界的一半**：同一台机器上别的进程也在抢 CPU；它不是「服务端慢了多少」的分解。
-- `scan` 的结论仍是**闭环**结论（「K 个并发客户端下」），不是生产到达率下的容量；要开环到达率请用 `aiperf` / `guidellm`。
-- 分位数置信区间是**分位数本身的不确定性**，不是「下一次测量的预测区间」，别拿它当 SLO 余量。
-- **不做分布式多机压测**，不测第三方付费 API 的绝对性能（网络抖动会污染结果）。
-
-## 开发
-
-```bash
-python3 -m pytest -q          # 全量测试（含真实本地 SSE 服务）
-python3 -m ruff check src tests scripts
-python3 scripts/red_check.py  # RED 反证：把修复回退后，对应测试必须变红
-```
-
-`red_check.py` 是变异检查的自动化版本：在临时副本上逐条回退修复（TTFT 取值时机、门禁边界、吞吐分母、token 口径、坏 `choices`、总时限、错误串回显、非字符串 `content`、残缺报告、warmup 退出码、`count=0` 带分位数、显存 `null`→`0`、硬件可比性、影子门禁退出码、label 恒 PASS、利用率方向、stop 截断、单样本 delta、零样本块、指纹 `none`、证据链不一致、影子读坏输入、指纹溯源、截断读数、物理不可能值、Collector 参数、lag 空样本 `null`、lag 真能测到阻塞、扫描违反即停、缺证据不算通过、scan 不可过门禁、lag 无来源、bootstrap 种子、小样本不给区间、client 块形状、server_env 可比性键、server_env 缺键回落、build_report 读真字段），跑对应用例并断言它**失败**。当前 **65/65** 全部变红——修复若只是摆设，这一步会变绿并报错。
-
-按 JD 练习的路径见 [`docs/labs.md`](docs/labs.md)（10 个实验，每个都有可复跑的通过判据）；这些能力的文献依据与「哪些只是文档、哪些真实现了」见 [`docs/papers.md`](docs/papers.md)。
+学习用的 10 个实验在 [`docs/labs.md`](docs/labs.md)。和别的压测工具的差别在 [`docs/ecosystem.md`](docs/ecosystem.md)，那边的 star 是别人的仓库、而且是快照。
 
 ## License
 
@@ -302,3 +124,5 @@ Apache-2.0
 ## 更多
 
 这只是其中一件。其余项目（含每个数字的落盘来源与复现命令）在 [AI Agent 求职作品集](https://wanxiangapp.xyz/portfolio/) 里。
+
+[Earlier technical notes and dated results](https://github.com/aidless/ttftkit/blob/8776a8d3caeae785be9b08df748871512bc2aa90/README.md)
