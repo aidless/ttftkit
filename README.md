@@ -107,16 +107,22 @@ python3 -m ttftkit gate results/run.json --policy configs/policy.json
 
 | 项 | 值 |
 | --- | --- |
-| red_check 用例 | 32 |
-| pytest 收集 | 205 |
+| red_check 用例 | 65 |
+| pytest 收集 | 335 |
 | CI jobs | tests, shadow-gate |
 | CI Python | 3.10, 3.12 |
 | red_check 的 CI Python | 3.12 |
 
 job `tests` 在 3.10 和 3.12 上做 `pip install -e '.[dev]'`、`ruff check src tests scripts`、`pytest`、以及 `pip wheel --no-deps`。`red_check.py` 只在 3.12 跑。job `shadow-gate` 用 Python 3.12、`pip install -e .`（没有 dev 依赖），对 `baselines/run1.json`–`run5.json` 跑影子脚本（策略是 `configs/policy.baseline.json`），并要求输出里至少有一条 `[PASS]` 或 `[FAIL]`。没有发布作业。
 
-学习用的 8 个实验在 [`docs/labs.md`](docs/labs.md)。和别的压测工具的差别在 [`docs/ecosystem.md`](docs/ecosystem.md)，那边的 star 是别人的仓库、而且是快照。
+学习用的 10 个实验在 [`docs/labs.md`](docs/labs.md)。和别的压测工具的差别在 [`docs/ecosystem.md`](docs/ecosystem.md)，那边的 star 是别人的仓库、而且是快照。
 
 ## License
 
 Apache-2.0
+
+## 更多
+
+这只是其中一件。其余项目（含每个数字的落盘来源与复现命令）在 [AI Agent 求职作品集](https://wanxiangapp.xyz/portfolio/) 里。
+
+[Earlier technical notes and dated results](https://github.com/aidless/ttftkit/blob/8776a8d3caeae785be9b08df748871512bc2aa90/README.md)

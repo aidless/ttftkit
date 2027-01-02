@@ -26,6 +26,7 @@ SCALAR_METRICS = (
     "mem_used_peak_mb",
     "mem_used_delta_mb",
     "gpu_util_peak_pct",
+    "client_lag_p95_ms",
 )
 # 硬件指标的相对比较只在同一块卡上有意义：显存总量不同 = 不可比
 HARDWARE_METRICS = frozenset({"mem_used_peak_mb", "mem_used_delta_mb", "gpu_util_peak_pct"})
@@ -36,6 +37,8 @@ _HW_FIELDS = {
     "gpu_util_peak_pct": "utilization_peak_pct",
 }
 MISSING_FINGERPRINTS = frozenset({"", "none", "None", "null"})
+# 报告类型：只有单次测量（run）可以过门禁；scan 是多级聚合，必须挑一级出来再判
+GATEABLE_KINDS = frozenset({"run"})
 KNOWN_METRICS = frozenset(
     [f"{m}.{f}" for m in DIST_METRICS for f in DIST_FIELDS] + list(SCALAR_METRICS)
 )
@@ -54,6 +57,9 @@ HIGHER_IS_BETTER = frozenset(
 CONFIG_KEYS = ("protocol", "model", "concurrency", "max_tokens", "requests", "prompt_sha256", "profile")
 
 
+_MISSING = object()  # 缺键 ≠ 值为 None：区分「没声明」与「显式声明为空」
+
+
 class _ConfigError(Exception):
     """规则或输入无效 → 退出码 2。"""
 
@@ -69,7 +75,7 @@ def _number(value, what: str) -> float:
 def _validate_rules(rules, baseline, candidate) -> dict:
     if not isinstance(rules, dict):
         raise _ConfigError("policy must be a JSON object")
-    unknown = set(rules) - {"limits", "regressions"}
+    unknown = set(rules) - {"limits", "regressions", "invariance", "stability"}
     if unknown:
         raise _ConfigError(f"unknown policy keys: {sorted(unknown)}")
     raw_limits = rules.get("limits", {})
@@ -79,7 +85,42 @@ def _validate_rules(rules, baseline, candidate) -> dict:
             raise _ConfigError(f"{key!r} must be a JSON object, got {type(value).__name__}")
     limits = raw_limits or {}
     regressions = raw_regressions or {}
-    if not limits and not regressions:
+    # invariance（batch 不变性）：同 prompt 不同 batch 下输出逐字节一致。
+    # 目前只支持 {"against_baseline": true}——candidate 输出必须与 baseline
+    # 逐字节一致；畸形策略是配置错误，不是「检查通过」。
+    raw_invariance = rules.get("invariance")
+    invariance = None
+    if raw_invariance is not None:
+        if not isinstance(raw_invariance, dict):
+            raise _ConfigError(f"'invariance' must be a JSON object, got {type(raw_invariance).__name__}")
+        unknown_inv = set(raw_invariance) - {"against_baseline"}
+        if unknown_inv:
+            raise _ConfigError(f"unknown invariance keys: {sorted(unknown_inv)}")
+        if raw_invariance.get("against_baseline") is not True:
+            raise _ConfigError("'invariance.against_baseline' must be true (only supported mode)")
+        if baseline is None:
+            raise _ConfigError("invariance policy requires a baseline report")
+        invariance = {"against_baseline": True}
+    # stability（采样解码分布稳定性）：temperature>0 时逐字节一致是错误预期
+    # （浮点噪声被采样放大），改判分歧率 = 与 baseline 不一致的输出占比 ≤ 上限。
+    raw_stability = rules.get("stability")
+    stability = None
+    if raw_stability is not None:
+        if not isinstance(raw_stability, dict):
+            raise _ConfigError(f"'stability' must be a JSON object, got {type(raw_stability).__name__}")
+        unknown_st = set(raw_stability) - {"against_baseline", "max_divergence_rate"}
+        if unknown_st:
+            raise _ConfigError(f"unknown stability keys: {sorted(unknown_st)}")
+        if raw_stability.get("against_baseline") is not True:
+            raise _ConfigError("'stability.against_baseline' must be true (only supported mode)")
+        cap = raw_stability.get("max_divergence_rate")
+        if not isinstance(cap, (int, float)) or isinstance(cap, bool) \
+                or not math.isfinite(cap) or not 0 <= cap <= 1:
+            raise _ConfigError("'stability.max_divergence_rate' must be a number in [0, 1]")
+        if baseline is None:
+            raise _ConfigError("stability policy requires a baseline report")
+        stability = {"against_baseline": True, "max_divergence_rate": float(cap)}
+    if not limits and not regressions and invariance is None and stability is None:
         raise _ConfigError("policy is empty: no rule would ever run")
 
     for name, value in limits.items():
@@ -96,7 +137,255 @@ def _validate_rules(rules, baseline, candidate) -> dict:
         if baseline is None:
             raise _ConfigError("relative policy requires a baseline report")
         _check_comparable(candidate, baseline, name)
-    return {"limits": limits, "regressions": regressions}
+    return {"limits": limits, "regressions": regressions,
+            "invariance": invariance, "stability": stability}
+
+
+# 不变性比较只要求「问的是同一个问题、用同一个模型、同一生成上限」；
+# concurrency/requests 是 batch 形态本身，允许（也应当）不同。
+#
+# server_env 是**服务端配置声明**（如 VLLM_BATCH_INVARIANT=1），不是压测形态：
+# 它决定「batch 改变输出」到底是预期行为还是缺陷（见 vLLM 文档
+# docs/features/batch_invariance.md：flag=0 时非确定性是设计，flag=1 才承诺不变）。
+# 不把它列进可比性键，就会把「配置不同」误判成「实现违反不变性」——方向最坏的误判。
+# 缺省 {} = 未声明；老报告没有这个键时读成 {}，仍与同为 {} 的一侧可比。
+INVARIANCE_CONFIG_KEYS = ("protocol", "model", "max_tokens", "prompt_sha256",
+                          "server_env")
+_CONFIG_KEY_DEFAULTS: dict[str, object] = {"server_env": {}, "load_mode": "closed-loop"}
+
+
+def _config_value(report: dict, key: str):
+    """取配置项，缺键时回落到该类键的语义缺省（只有 server_env 有缺省）。"""
+    config = report["config"]
+    if key in config:
+        return config[key]
+    return _CONFIG_KEY_DEFAULTS.get(key, _MISSING)
+
+
+def _check_invariance(candidate: dict, baseline: dict) -> dict | None:
+    """batch 不变性检查：两份报告的捕获输出必须逐字节一致。
+
+    fail-closed：任一侧缺 outputs、空 outputs、条目畸形、index 集不一致
+    都是「没测」→ _ConfigError（exit 2），绝不折成通过或 FAIL。
+    返回 PASS/FAIL 检查条目；证据问题直接抛 _ConfigError。
+    """
+    differing = [k for k in INVARIANCE_CONFIG_KEYS
+                 if _config_value(candidate, k) != _config_value(baseline, k)]
+    if differing:
+        raise _ConfigError(
+            f"measurements are not comparable for invariance: {differing} differ"
+        )
+    labeled = (("candidate", candidate), ("baseline", baseline))
+    for label, report in labeled:
+        outputs = report.get("outputs")
+        if not isinstance(outputs, list) or not outputs:
+            raise _ConfigError(
+                f"{label} report has no captured outputs — run the benchmark with "
+                "capture_outputs=True; missing evidence is not a pass"
+            )
+        for entry in outputs:
+            if not isinstance(entry, dict):
+                raise _ConfigError(f"{label} outputs entry must be an object: {entry!r}")
+            idx, text = entry.get("index"), entry.get("text")
+            if isinstance(idx, bool) or not isinstance(idx, int) or idx < 0:
+                raise _ConfigError(f"{label} outputs entry has invalid index: {idx!r}")
+            if not isinstance(text, str):
+                raise _ConfigError(f"{label} outputs[{idx}] text must be a string, got {type(text).__name__}")
+    cand_out = {e["index"]: e["text"] for e in candidate["outputs"]}
+    base_out = {e["index"]: e["text"] for e in baseline["outputs"]}
+    if set(cand_out) != set(base_out):
+        raise _ConfigError(
+            f"output index sets differ (candidate {sorted(cand_out)} vs baseline {sorted(base_out)}); "
+            "invariance needs the same prompts measured on both sides"
+        )
+    mismatched = sorted(i for i in cand_out if cand_out[i] != base_out[i])
+    if mismatched:
+        first = mismatched[0]
+        return {
+            "rule": "invariance", "kind": "invariance", "status": "FAIL",
+            "observed": f"{len(mismatched)}/{len(cand_out)} outputs differ",
+            "threshold": "0 differing outputs",
+            "reason": f"output[{first}] differs from baseline (batch changed the output)",
+        }
+    return {
+        "rule": "invariance", "kind": "invariance", "status": "PASS",
+        "observed": f"{len(cand_out)} outputs byte-identical to baseline",
+        "threshold": "0 differing outputs", "reason": "",
+    }
+
+
+# stability 的可比性键：invariance 四键之外，采样参数也必须一致——
+# 不同采样路径的报告放一起比分歧率是假比较。
+STABILITY_CONFIG_KEYS = INVARIANCE_CONFIG_KEYS + ("temperature", "top_p", "seed")
+
+
+def wilson_interval(k: int, n: int, z: float = 1.96) -> tuple[float, float]:
+    """二项比例的 Wilson 区间（默认 95%）。
+
+    为什么不用 k/n ± 正态近似：小样本下正态近似在 0 与 1 附近会给出
+    负的下界或超过 1 的上界，而这里天天在判「0/40 到底算不算证据」。
+    n=0 返回 (0.0, 1.0) —— 无证据不等于零分歧，调用方必须自己降级。
+    """
+    if n < 0 or k < 0 or k > n:
+        raise ValueError(f'invalid binomial counts: k={k}, n={n}')
+    if n == 0:
+        return (0.0, 1.0)
+    p = k / n
+    z2 = z * z
+    denom = 1 + z2 / n
+    centre = (p + z2 / (2 * n)) / denom
+    half = z * math.sqrt(p * (1 - p) / n + z2 / (4 * n * n)) / denom
+    return (max(0.0, centre - half), min(1.0, centre + half))
+
+
+def decisiveness(k: int, n: int, cap: float, z: float = 1.96) -> str:
+    """把区间折成判词：这个读数的 PASS/FAIL 是总体结论还是只是点估计。
+
+    PASS_DECISIVE：上界 < cap，数据足以宣称「分歧率 ≤ cap」。
+    FAIL_DECISIVE：下界 > cap，数据足以宣称「分歧率 > cap」。
+    NOT_DECISIVE ：区间跨过 cap，样本量不够，只能报区间不能报结论。
+    """
+    if not math.isfinite(cap) or cap < 0 or cap > 1:
+        raise ValueError(f'cap must be a finite number in [0, 1], got {cap}')
+    lo, hi = wilson_interval(k, n, z)
+    if hi < cap:
+        return "PASS_DECISIVE"
+    if lo > cap:
+        return "FAIL_DECISIVE"
+    return "NOT_DECISIVE"
+
+
+def _wilson_upper(k: int, n: int, z: float = 1.96) -> float:
+    """二项比例 Wilson 95% 上界。n 小时点估计 k/n 的 PASS 不等于置信结论。"""
+    return wilson_interval(k, n, z)[1]
+
+
+def _min_n_zero_divergence(cap: float) -> int | None:
+    """零分歧时把 Wilson 上界压到 cap 以下所需的最小样本数；cap<=0 无解。"""
+    if cap <= 0:
+        return None
+    for n in range(1, 10000):
+        if _wilson_upper(0, n) < cap:
+            return n
+    return None
+
+
+def _power_witness(k: int, n: int, cap: float) -> dict | None:
+    """stability PASS 的功效见证：上界仍超过上限时，把「PASS 不是证据」写进判决书。
+
+    与 basis 见证同款：不改 PASS/FAIL（判决按点估计），只禁止把小样本 PASS
+    读成「分歧率 ≤ 上限」。实测依据见 results/invariance-2026-11-10/verdict-queries-multirun.md。
+    """
+    upper = _wilson_upper(k, n)
+    if upper <= cap:
+        return None
+    need = _min_n_zero_divergence(cap)
+    need_str = f"n>={need} zero-divergence queries needed" if need is not None else \
+               "no finite n resolves a zero cap; quote the upper bound"
+    return {
+        "rule": "stability", "kind": "power", "status": "PASS",
+        "observed": (f"PASS on {k}/{n} divergences is not evidence rate<={cap:g}: "
+                     f"Wilson 95% upper={upper:.3f}; {need_str}"),
+        "threshold": cap, "reason": "",
+    }
+
+
+def _check_stability(candidate: dict, baseline: dict, max_rate: float) -> tuple[dict, int, int]:
+    """采样解码分布稳定性检查：分歧率 = 与 baseline 不一致的输出占比 ≤ max_rate。
+
+    fail-closed 与 invariance 同款：缺 outputs/畸形条目/index 集不一致都是
+    「没测」→ _ConfigError（exit 2），绝不折成通过。
+    与 invariance 的区别：不要求逐字节一致，只约束分歧占比（temperature>0
+    时浮点噪声被采样放大，0 分歧是错误预期——见 results/invariance 判决书）。
+    """
+    differing = [k for k in STABILITY_CONFIG_KEYS
+                 if _config_value(candidate, k) != _config_value(baseline, k)]
+    if differing:
+        raise _ConfigError(
+            f"measurements are not comparable for stability: {differing} differ"
+        )
+    labeled = (("candidate", candidate), ("baseline", baseline))
+    for label, report in labeled:
+        outputs = report.get("outputs")
+        if not isinstance(outputs, list) or not outputs:
+            raise _ConfigError(
+                f"{label} report has no captured outputs — run the benchmark with "
+                "capture_outputs=True; missing evidence is not a pass"
+            )
+        for entry in outputs:
+            if not isinstance(entry, dict):
+                raise _ConfigError(f"{label} outputs entry must be an object: {entry!r}")
+            idx, text = entry.get("index"), entry.get("text")
+            if isinstance(idx, bool) or not isinstance(idx, int) or idx < 0:
+                raise _ConfigError(f"{label} outputs entry has invalid index: {idx!r}")
+            if not isinstance(text, str):
+                raise _ConfigError(f"{label} outputs[{idx}] text must be a string, got {type(text).__name__}")
+    cand_out = {e["index"]: e["text"] for e in candidate["outputs"]}
+    base_out = {e["index"]: e["text"] for e in baseline["outputs"]}
+    if set(cand_out) != set(base_out):
+        raise _ConfigError(
+            f"output index sets differ (candidate {sorted(cand_out)} vs baseline {sorted(base_out)}); "
+            "stability needs the same prompts measured on both sides"
+        )
+    diverged = sorted(i for i in cand_out if cand_out[i] != base_out[i])
+    rate = len(diverged) / len(cand_out)
+    observed = f"{len(diverged)}/{len(cand_out)} outputs diverge (rate {rate:.3f})"
+    if rate > max_rate + 1e-12:
+        detail = ""
+        if diverged:
+            first = diverged[0]
+            pos = next(
+                (k for k, (a, b) in enumerate(
+                    zip(base_out[first], cand_out[first], strict=False))
+                 if a != b),
+                None,
+            )
+            len_detail = (f"; output[{first}] length differs "
+                          f"({len(base_out[first])} vs {len(cand_out[first])})")
+            detail = (f"; output[{first}] first differs at char {pos}"
+                      if pos is not None else len_detail)
+        return {
+            "rule": "stability", "kind": "stability", "status": "FAIL",
+            "observed": observed, "threshold": f"divergence_rate <= {max_rate:g}",
+            "reason": f"divergence_rate {rate:.3f} exceeds cap {max_rate:g}{detail}",
+        }, len(diverged), len(cand_out)
+    return {
+        "rule": "stability", "kind": "stability", "status": "PASS",
+        "observed": observed, "threshold": f"divergence_rate <= {max_rate:g}",
+        "reason": "",
+    }, len(diverged), len(cand_out)
+
+
+def _check_load_shape(candidate: dict, baseline: dict, metric: str) -> None:
+    """负载形态可比性：闭环与开环是两个不同的实验（coordinated omission），
+    延迟数字不可互比；开环之间到达率必须一致（种子可不同，那只是调度的
+    另一次实现）。缺 load_mode 键的老报告读成 closed-loop（与引入该键
+    之前的全部历史报告兼容）；未知的 load_mode 取值直接判不可比。
+    """
+    cand_mode = _config_value(candidate, "load_mode")
+    base_mode = _config_value(baseline, "load_mode")
+    for label, mode in (("candidate", cand_mode), ("baseline", base_mode)):
+        if mode not in ("closed-loop", "open-loop"):
+            raise _ConfigError(
+                f"{label} config has unknown load_mode {mode!r} (cannot compare for {metric})"
+            )
+    if cand_mode != base_mode:
+        raise _ConfigError(
+            f"measurements are not comparable for {metric}: "
+            f"load_mode {base_mode!r} (baseline) vs {cand_mode!r} (candidate) differ"
+        )
+    if cand_mode == "open-loop":
+        cand_rate = _config_value(candidate, "arrival_rate")
+        base_rate = _config_value(baseline, "arrival_rate")
+        if cand_rate is _MISSING or base_rate is _MISSING:
+            raise _ConfigError(
+                f"open-loop report missing arrival_rate (cannot compare for {metric})"
+            )
+        if cand_rate != base_rate:
+            raise _ConfigError(
+                f"measurements are not comparable for {metric}: "
+                f"arrival_rate {base_rate!r} (baseline) vs {cand_rate!r} (candidate) differ"
+            )
 
 
 def _check_comparable(candidate: dict, baseline: dict, metric: str) -> None:
@@ -110,6 +399,7 @@ def _check_comparable(candidate: dict, baseline: dict, metric: str) -> None:
     differing = [k for k in CONFIG_KEYS if candidate["config"][k] != baseline["config"][k]]
     if differing:
         raise _ConfigError(f"measurements are not comparable for {metric}: {differing} differ")
+    _check_load_shape(candidate, baseline, metric)
 
 
 def _lookup(summary: dict, path: str):
@@ -263,6 +553,52 @@ def _check_hardware_evidence(report: dict, label: str) -> None:
         )
 
 
+def _check_client_evidence(report: dict, label: str) -> None:
+    """客户端 lag 读数必须能追溯到 client 块（与硬件证据同等待遇）。
+
+    没有这一步，报告可以只手写一个 `client_lag_p95_ms` 就宣称「客户端没问题」。
+    """
+    summary = report["summary"]
+    block = report.get("client")
+    claimed = summary.get("client_lag_p95_ms")
+    if block is None:
+        if claimed is not None:
+            raise _ConfigError(
+                f"{label} summary claims client_lag_p95_ms without a 'client' block"
+            )
+        return
+    if not isinstance(block, dict):
+        raise _ConfigError(f"{label} 'client' must be an object or null")
+    lag = block.get("lag_ms")
+    if lag is None:
+        if claimed is not None:
+            raise _ConfigError(
+                f"{label} summary claims client_lag_p95_ms but client.lag_ms is null"
+            )
+        return
+    if not isinstance(lag, dict):
+        raise _ConfigError(f"{label} client.lag_ms must be an object")
+    samples = lag.get("samples")
+    if isinstance(samples, bool) or not isinstance(samples, int) or samples < 0:
+        raise _ConfigError(
+            f"{label} client.lag_ms.samples must be a non-negative integer, got {samples!r}"
+        )
+    expected = lag.get("p95_ms")
+    if expected is None and claimed is None:
+        return
+    for value in (expected, claimed):
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            raise _ConfigError(
+                f"{label} client_lag_p95_ms does not match client.lag_ms.p95_ms: "
+                f"{claimed!r} vs {expected!r}"
+            )
+    if abs(float(claimed) - float(expected)) > 1e-6:
+        raise _ConfigError(
+            f"{label} client_lag_p95_ms ({claimed!r}) disagrees with client.lag_ms.p95_ms "
+            f"({expected!r})"
+        )
+
+
 def _hardware_fingerprint(report: dict, label: str) -> str:
     """取可比较的硬件指纹；拿不到就 fail-closed（而不是当成同一块卡）。"""
     config = report.get("config")
@@ -329,7 +665,17 @@ def evaluate(candidate: dict, rules: dict, baseline: dict | None = None) -> dict
     checks: list[dict] = []
     reasons: list[str] = []
     try:
-        if not isinstance(candidate, dict) or not isinstance(candidate.get("summary"), dict):
+        if not isinstance(candidate, dict):
+            raise _ConfigError("candidate report must be a JSON object")
+        # 先判报告类型再判内容：scan 报告本来就没有 summary 段，
+        # 若先查 summary，报错会变成「缺 summary」而掩盖真正原因。
+        kind = candidate.get("kind", "run")
+        if kind not in GATEABLE_KINDS:
+            raise _ConfigError(
+                f"report kind {kind!r} is not gateable: scan reports aggregate several load "
+                "levels — pick one level (levels[i].summary) and gate it as a run report"
+            )
+        if not isinstance(candidate.get("summary"), dict):
             raise _ConfigError("candidate report has no summary block")
         policy = _validate_rules(rules, baseline, candidate)
     except _ConfigError as exc:
@@ -339,6 +685,7 @@ def evaluate(candidate: dict, rules: dict, baseline: dict | None = None) -> dict
     try:
         _validate_summary(summary)
         _check_hardware_evidence(candidate, "candidate")
+        _check_client_evidence(candidate, "candidate")
     except _ConfigError as exc:
         return {"exit_code": 2, "checks": [], "reasons": [str(exc)]}
 
@@ -351,6 +698,7 @@ def evaluate(candidate: dict, rules: dict, baseline: dict | None = None) -> dict
         try:
             _validate_summary(base)
             _check_hardware_evidence(baseline, "baseline")
+            _check_client_evidence(baseline, "baseline")
         except _ConfigError as exc:
             return {"exit_code": 2, "checks": [], "reasons": [f"baseline: {exc}"]}
         # 显存/利用率的比较只对同一块卡有意义（绝对上限同理：512 MB 的增长上限
@@ -366,6 +714,32 @@ def evaluate(candidate: dict, rules: dict, baseline: dict | None = None) -> dict
             if cand_hw != base_hw:
                 return {"exit_code": 2, "checks": [], "reasons": [
                     f"hardware differs ({cand_hw!r} vs {base_hw!r}): not comparable"]}
+
+    # batch 不变性：独立于延迟/吞吐类规则运行（即便两者都不在策略里也要执行）
+    if policy.get("invariance"):
+        try:
+            inv_check = _check_invariance(candidate, baseline)
+        except _ConfigError as exc:
+            return {"exit_code": 2, "checks": [], "reasons": [str(exc)]}
+        if inv_check is not None:
+            checks.append(inv_check)
+            if inv_check["status"] == "FAIL":
+                reasons.append(inv_check["reason"])
+
+    # 采样解码分布稳定性：与 invariance 互斥使用（逐字节一致 vs 分歧率上限）
+    if policy.get("stability"):
+        try:
+            st_check, st_k, st_n = _check_stability(
+                candidate, baseline, policy["stability"]["max_divergence_rate"])
+        except _ConfigError as exc:
+            return {"exit_code": 2, "checks": [], "reasons": [str(exc)]}
+        checks.append(st_check)
+        if st_check["status"] == "FAIL":
+            reasons.append(st_check["reason"])
+        else:
+            power = _power_witness(st_k, st_n, policy["stability"]["max_divergence_rate"])
+            if power is not None:
+                checks.append(power)
 
     failed = summary["requests"] - summary["successful_requests"]
     error_rate = summary["error_rate"]
@@ -389,6 +763,21 @@ def evaluate(candidate: dict, rules: dict, baseline: dict | None = None) -> dict
                            "reason": "metric missing or not a finite number"})
             reasons.append(f"{name}: no usable value")
             continue
+        # p99_basis 见证：n<20 时 p99 由末位 1–2 个样本主导、不是可分位估计
+        #（verdict-matrix 补充发现 3；canonical runD 实测 p99 123.7 vs max 123.9）。
+        # 不改 PASS/FAIL（上限判定本身仍有效），但判决书必须带着这条出处，
+        # 防止「8 个样本的 p99」被当真分位数引用。
+        if name.endswith(".p99"):
+            prefix = name[:-len(".p99")]
+            node = summary.get(prefix)
+            if isinstance(node, dict) and node.get("p99_basis") == "max":
+                checks.append({
+                    "metric": name, "kind": "basis", "status": "PASS",
+                    "observed": f"p99 is dominated by the extreme sample(s) of {node.get('count')} samples "
+                                "(n<20, max-dominated, not a quantile estimate); "
+                                "quote p50 for latency conclusions",
+                    "threshold": limit, "reason": "",
+                })
         short = _insufficient_samples(summary, name)
         if short:
             checks.append({"metric": name, "kind": "limit", "status": "FAIL",

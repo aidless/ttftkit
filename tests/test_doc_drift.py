@@ -11,7 +11,7 @@ from pathlib import Path
 
 from conftest import SCENARIOS
 
-from ttftkit.metrics import summarize
+from ttftkit.metrics import MIN_CI_SAMPLES, summarize
 from ttftkit.models import RequestRecord
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -54,8 +54,8 @@ def test_red_check_and_lab_counts():
     match = re.search(r"red_check\.py\s+#\s+(\d+)/\1 条必须 RED", labs)
     assert match is not None
     assert int(match.group(1)) == n
-    assert len(re.findall(r"^## Lab \d+", labs, re.M)) == 8
-    assert "8 个实验" in readme
+    assert len(re.findall(r"^## Lab \d+", labs, re.M)) == 10
+    assert "10 个实验" in readme
 
 
 def test_pytest_collected_matches_readme():
@@ -241,7 +241,16 @@ def test_checked_in_summaries_match_records():
         data = json.loads(path.read_text(encoding="utf-8"))
         got = summarize(_as_records(data), data["duration_s"], hardware=data.get("hardware"))
         for key, value in data["summary"].items():
-            assert _close(value, got[key]), f"{path.name} {key}"
+            current = got[key]
+            # Historical distributions predate CI and the p99 sample-size label.
+            # Check both additions explicitly, then compare every stored field.
+            if isinstance(value, dict) and "p99" in value and "p99_basis" not in value:
+                assert set(current) - set(value) == {"p99_basis", "ci"}
+                count = value["count"]
+                assert current["p99_basis"] == ("max" if count < 20 else "quantile")
+                assert (current["ci"] is None) == (count < MIN_CI_SAMPLES)
+                current = {k: current[k] for k in value}
+            assert _close(value, current), f"{path.name} {key}"
         for key, value in got.items():
             if key not in data["summary"]:
                 assert value is None, f"{path.name} dropped non-null {key}"

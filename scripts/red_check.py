@@ -38,7 +38,7 @@ CASES = [
              'raise ValueError(f"invalid usage field: {what}")',
              'raise ValueError(f"invalid usage: {what}={value!r}")'),
             ("src/ttftkit/client.py",
-             'return _fail(index, t0, "unsuccessful finish_reason", latency_ms)',
+             'return _fail(index, t0, "unsuccessful finish_reason", latency_ms, output_text=captured)',
              'return _fail(index, t0, f"unsuccessful finish_reason: {finish_reason}", latency_ms)'),
         ],
         "tests/test_client_hardening.py::test_errors_do_not_echo_server_values",
@@ -85,6 +85,7 @@ CASES = [
              "        try:\n"
              "            _validate_summary(base)\n"
              "            _check_hardware_evidence(baseline, \"baseline\")\n"
+             "            _check_client_evidence(baseline, \"baseline\")\n"
              "        except _ConfigError as exc:\n"
              "            return {\"exit_code\": 2, \"checks\": [], \"reasons\": [f\"baseline: {exc}\"]}\n",
              ""),
@@ -108,12 +109,13 @@ CASES = [
             ("src/ttftkit/client.py",
              "    try:\n"
              "        return await asyncio.wait_for(\n"
-             "            _measure_once(client, payload, index=index, t0=t0, timeout_s=timeout_s, path=path),\n"  # noqa: E501
+             "            _measure_once(client, payload, index=index, t0=t0, timeout_s=timeout_s,\n"
+             "                          path=path, capture_text=capture_text),\n"  # noqa: E501
              "            timeout=timeout_s,\n"
              "        )\n"
              "    except asyncio.TimeoutError:\n"
              "        return _fail(index, t0, \"timeout\")\n",
-             "    return await _measure_once(client, payload, index=index, t0=t0, timeout_s=timeout_s, path=path)\n"),  # noqa: E501
+             "    return await _measure_once(client, payload, index=index, t0=t0, timeout_s=timeout_s, path=path, capture_text=capture_text)\n"),  # noqa: E501
         ],
         "tests/test_client_hardening.py::test_total_deadline_stops_slow_trickle "
         "tests/test_client_hardening.py::test_no_newline_trickle_hits_total_deadline",
@@ -449,6 +451,352 @@ CASES = [
              ''),
         ],
         "tests/test_cli.py::test_version_flag_prints_the_installed_version",
+    ),
+    (
+        "M31 空样本的 lag 统计必须是 null（不是 0）",
+        [
+            ("src/ttftkit/lag.py",
+             """    values = [float(v) for v in samples]
+    if not values:
+        return None
+""",
+             """    values = [float(v) for v in samples]
+    if not values:
+        return {"samples": 0, "interval_s": interval_s, "p50_ms": 0.0,
+                "p95_ms": 0.0, "max_ms": 0.0}
+"""),
+        ],
+        "tests/test_lag.py::test_lag_stats_empty_is_none_not_zero",
+    ),
+    (
+        "M32 lag 监视器必须真的测到事件循环被堵住",
+        [
+            ("src/ttftkit/lag.py",
+             '            lag_ms = (loop.time() - t0 - self.interval_s) * 1000.0\n',
+             '            lag_ms = 0.0\n'),
+        ],
+        "tests/test_lag.py::test_monitor_detects_a_blocked_event_loop",
+    ),
+    (
+        "M33 一旦违反 SLO 就停（不许继续往上扫）",
+        [
+            ("src/ttftkit/scan.py",
+             """        if bad:
+            stopped_at = level
+            break
+""",
+             """        if bad:
+            stopped_at = level
+"""),
+        ],
+        "tests/test_scan.py::test_scan_stops_at_first_violation_and_keeps_the_bad_level",
+    ),
+    (
+        "M34 缺证据（p95 为 null）不算满足 SLO",
+        [
+            ("src/ttftkit/scan.py",
+             """        if value is None:
+            found.append(f"{label} missing (no evidence)")
+        elif value > bound + 1e-9:
+            found.append(f"{label} {value:.1f} > {bound:.1f}")
+""",
+             """        if value is not None and value > bound + 1e-9:
+            found.append(f"{label} {value:.1f} > {bound:.1f}")
+"""),
+        ],
+        "tests/test_scan.py::test_missing_ttft_evidence_is_not_satisfied",
+    ),
+    (
+        "M35 scan 报告不能当单次测量过门禁",
+        [
+            ("src/ttftkit/gate.py",
+             """        kind = candidate.get("kind", "run")
+        if kind not in GATEABLE_KINDS:
+            raise _ConfigError(
+                f"report kind {kind!r} is not gateable: scan reports aggregate several load "
+                "levels — pick one level (levels[i].summary) and gate it as a run report"
+            )
+""",
+             ""),
+        ],
+        "tests/test_scan.py::test_gate_refuses_a_scan_report",
+    ),
+    (
+        "M36 summary 不能凭空声称客户端 lag（必须有 client 块）",
+        [
+            ("src/ttftkit/gate.py",
+             """    if block is None:
+        if claimed is not None:
+            raise _ConfigError(
+                f"{label} summary claims client_lag_p95_ms without a 'client' block"
+            )
+        return
+""",
+             """    if block is None:
+        return
+"""),
+        ],
+        "tests/test_client_lag_gate.py::test_summary_claiming_lag_without_a_client_block_is_configuration_error",
+    ),
+    (
+        "M37 bootstrap 必须用固定种子（否则每次 CI 判定不可复现）",
+        [
+            ("src/ttftkit/metrics.py",
+             "    rng = random.Random(seed)\n",
+             "    rng = random.Random()\n"),
+        ],
+        "tests/test_metrics_ci.py::test_bootstrap_threads_the_seed_into_the_rng "
+        "tests/test_metrics_ci.py::test_interval_is_deterministic",
+    ),
+    (
+        "M38 样本太少时不发置信区间",
+        [
+            ("src/ttftkit/metrics.py",
+             "               if len(data) >= MIN_CI_SAMPLES else None),\n",
+             "               if True else None),\n"),
+        ],
+        "tests/test_metrics_ci.py::test_small_sample_has_no_interval",
+    ),
+    (
+        "M39 client 块必须是容器（lag 统计放在 client.lag_ms 下）",
+        [
+            ("src/ttftkit/runner.py",
+             """        client_block = ({"timing": "asyncio-event-loop", "lag_ms": lag_block}
+                        if lag_block is not None else None)
+""",
+             "        client_block = lag_block\n"),
+        ],
+        "tests/test_lag.py::test_run_reports_client_lag_in_the_canonical_shape",
+    ),
+    (
+        "M40 invariance 必须真的逐字节比较输出（不是永远 PASS）",
+        [
+            ("src/ttftkit/gate.py",
+             "    mismatched = sorted(i for i in cand_out if cand_out[i] != base_out[i])",
+             "    mismatched: list[int] = []  # mutation: 不比较"),
+        ],
+        "tests/test_gate_invariance.py::test输出不一致_失败",
+    ),
+    (
+        "M41 缺 outputs 是配置错误（不是静默放行）",
+        [
+            ("src/ttftkit/gate.py",
+             '        outputs = report.get("outputs")\n'
+             "        if not isinstance(outputs, list) or not outputs:\n",
+             '        outputs = report.get("outputs")\n'
+             "        if False:\n"),
+        ],
+        "tests/test_gate_invariance.py::test缺outputs_是没测不是通过 "
+        "tests/test_gate_invariance.py::test空outputs_没测",
+    ),
+    (
+        "M42 采样参数校验被拿掉 → 非法 temperature 静默通过",
+        [
+            ("src/ttftkit/runner.py",
+             "    if not isinstance(temperature, (int, float)) or isinstance(temperature, bool) \\\n"
+             "            or not (0 <= temperature <= 2):\n"
+             "        raise ValueError('temperature must be a number in [0, 2]')\n",
+             "    if False:\n"
+             "        raise ValueError('temperature must be a number in [0, 2]')\n"),
+        ],
+        "tests/test_runner_sampling.py::test非法temperature被拒",
+    ),
+    (
+        "M43 采样参数不进 config → 不同采样的报告假可比",
+        [
+            ("src/ttftkit/runner.py",
+             "              'profile': profile, 'temperature': temperature, 'timeout_s': timeout_s,\n"
+             "              'top_p': top_p, 'seed': seed,\n",
+             "              'profile': profile, 'temperature': 0, 'timeout_s': timeout_s,\n"),
+        ],
+        "tests/test_runner_sampling.py::test报告config带采样参数_可比性生效",
+    ),
+    (
+        "M44 stability 分歧率比较被拿掉 → 分歧率超标照样 PASS",
+        [
+            ("src/ttftkit/gate.py",
+             "    if rate > max_rate + 1e-12:\n",
+             "    if False:\n"),
+        ],
+        "tests/test_gate_stability.py::test分歧率超上限_失败",
+    ),
+    (
+        "M45 stability 采样参数可比性键被剥 → seed 不同的报告假可比",
+        [
+            ("src/ttftkit/gate.py",
+             "STABILITY_CONFIG_KEYS = INVARIANCE_CONFIG_KEYS + (\"temperature\", \"top_p\", \"seed\")",
+             "STABILITY_CONFIG_KEYS = INVARIANCE_CONFIG_KEYS"),
+        ],
+        "tests/test_gate_stability.py::test采样参数不同_不可比",
+    ),
+    (
+        "M46 p99_basis 恒标 quantile → max 伪影照常冒充分位数",
+        [
+            ("src/ttftkit/metrics.py",
+             "        \"p99_basis\": \"max\" if len(data) < 20 else \"quantile\",",
+             "        \"p99_basis\": \"quantile\","),
+        ],
+        "tests/test_metrics_p99_basis.py::test样本8_p99就是max_必须标注",
+    ),
+    (
+        "M47 gate basis 见证剥离 → max 伪影进判决书无人知晓",
+        [
+            ("src/ttftkit/gate.py",
+             "            if isinstance(node, dict) and node.get(\"p99_basis\") == \"max\":",
+             "            if False:"),
+        ],
+        "tests/test_gate_p99_basis.py::test样本不足_上限规则带basis见证",
+    ),
+    (
+        "M48 多 prompt 退回单 prompt 固定 payload → 独立样本口径失效",
+        [
+            ("src/ttftkit/runner.py",
+             "                    rec = await measure_request(client, _payload_for(index), index=index,",
+             "                    rec = await measure_request(client, payload, index=index,"),
+        ],
+        "tests/test_runner_multiprompt.py::test每请求用自己的prompt与seed加index",
+    ),
+    (
+        "M49 seed 不加 index → 每请求种子仍是同一枚",
+        [
+            ("src/ttftkit/runner.py",
+             "        request_seeds = [None if seed is None else seed + i for i in range(requests)]",
+             "        request_seeds = [seed] * requests"),
+        ],
+        "tests/test_runner_multiprompt.py::test每请求用自己的prompt与seed加index",
+    ),
+    (
+        "M50 stability 功效见证被剥离 → 0/8 的 PASS 冒充 rate<=0.2 的证据",
+        [
+            ("src/ttftkit/gate.py",
+             "            if power is not None:",
+             "            if False:"),
+        ],
+        "tests/test_gate_stability_power.py::test样本少_PASS带power见证",
+    ),
+    (
+        "M51 功效见证永远附 → 样本充足/上限更宽时假报警",
+        [
+            ("src/ttftkit/gate.py",
+             "    if upper <= cap:",
+             "    if False:"),
+        ],
+        "tests/test_gate_stability_power.py::test样本足_PASS无power见证",
+    ),
+    (
+        "M52 Wilson 上界退化成点估计 → 小样本不确证被抹掉",
+        [
+            ("src/ttftkit/gate.py",
+             "    return wilson_interval(k, n, z)[1]",
+             "    return k / n"),
+        ],
+        "tests/test_gate_stability_power.py::test样本少_PASS带power见证 "
+        "tests/test_gate_wilson.py::TestWilsonInterval::test_零分歧时上界随样本量收紧",
+    ),
+    (
+        "M53 所需样本数被写死 → 16 变成 2 的假处方",
+        [
+            ("src/ttftkit/gate.py",
+             "    need_str = f\"n>={need} zero-divergence queries needed\" if need is not None else \\",
+             "    need_str = \"n>=2 zero-divergence queries needed\" if need is not None else \\"),
+        ],
+        "tests/test_gate_stability_power.py::test样本少_PASS带power见证",
+    ),
+    (
+        "M56 判词恒为决定性通过 → 区间跨阈值也报 PASS",
+        [
+            ("src/ttftkit/gate.py",
+             "    if hi < cap:",
+             "    if True:"),
+        ],
+        "tests/test_gate_wilson.py::TestDecisiveness::test_区间跨过上限判不了 "
+        "tests/test_gate_wilson.py::TestDecisiveness::test_下界高于上限判决定性失败",
+    ),
+    (
+        "M57 零样本返回零宽区间 → 无证据被读成零分歧",
+        [
+            ("src/ttftkit/gate.py",
+             "    if n == 0:\n        return (0.0, 1.0)",
+             "    if n == 0:\n        return (0.0, 0.0)"),
+        ],
+        "tests/test_gate_wilson.py::TestWilsonInterval::test_样本为零时返回全区间而不是零宽",
+    ),
+    (
+        "M58 下界不夹到零 → 区间下界出现负数",
+        [
+            ("src/ttftkit/gate.py",
+             "    return (max(0.0, centre - half), min(1.0, centre + half))",
+             "    return (centre - half, min(1.0, centre + half))"),
+        ],
+        "tests/test_gate_wilson.py::TestWilsonInterval::test_端点必须精确夹在零到一之间",
+    ),
+    (
+        "M59 非法计数不校验 → k>n 静默算出假区间",
+        [
+            ("src/ttftkit/gate.py",
+             "    if n < 0 or k < 0 or k > n:\n"
+             "        raise ValueError(f'invalid binomial counts: k={k}, n={n}')",
+             "    if False:\n        raise ValueError(f'invalid binomial counts: k={k}, n={n}')"),
+        ],
+        "tests/test_gate_wilson.py::TestWilsonInterval::test_非法计数抛ValueError",
+    ),
+    (
+        "M60 prompt 集合混入重复条 → 分母被做假成 39",
+        [
+            ("scripts/invariance_queries40_run.py",
+             '    "如果两次基准的读数差异很大，应该先怀疑什么？三句话。",',
+             '    "用三句话解释 KV cache 为什么能让 LLM 推理变快。",'),
+        ],
+        "tests/test_queries40_prompts.py::test_prompt两两不同 "
+        "tests/test_queries40_prompts.py::test_prompt条数等于声明的样本量",
+    ),
+    (
+        "M61 样本量声明与集合长度脱钩 → 40 写成 39 也照跑",
+        [
+            ("scripts/invariance_queries40_run.py",
+             "N = 40",
+             "N = 39"),
+        ],
+        "tests/test_queries40_prompts.py::test_prompt条数等于声明的样本量",
+    ),
+    (
+        "M62 server_env 退出可比性键 → 配置不同被伪装成实现违反不变性",
+        [
+            ("src/ttftkit/gate.py",
+             'INVARIANCE_CONFIG_KEYS = ("protocol", "model", "max_tokens", "prompt_sha256",\n'
+             '                          "server_env")',
+             'INVARIANCE_CONFIG_KEYS = ("protocol", "model", "max_tokens", "prompt_sha256")'),
+        ],
+        "tests/test_gate_server_env.py::Testinvariance闸的server_env::test_flag不同_判不可比而不是判失败 "
+        "tests/test_gate_server_env.py::Teststability闸的server_env::test_flag不同_判不可比",
+    ),
+    (
+        "M63 缺键不回落 → 老报告（无 server_env）被判成与自身不可比",
+        [
+            ("src/ttftkit/gate.py",
+             '_CONFIG_KEY_DEFAULTS: dict[str, object] = {"server_env": {}, "load_mode": "closed-loop"}',
+             '_CONFIG_KEY_DEFAULTS: dict[str, object] = {"load_mode": "closed-loop"}'),
+        ],
+        "tests/test_gate_server_env.py::Testinvariance闸的server_env::test_老报告都没有该键_仍可比 "
+        "tests/test_gate_server_env.py::Testinvariance闸的server_env::test_显式空声明与缺键等价",
+    ),
+    (
+        "M65 MODEL 写死底模 → 交叉格实弹（LoRA adapter 名）打不到目标模型",
+        [
+            ("scripts/invariance_queries40_run.py",
+             'MODEL = os.environ.get("MODEL_NAME", "Qwen3-4B-AWQ")',
+             'MODEL = "Qwen3-4B-AWQ"'),
+        ],
+        "tests/test_queries40_report.py::test_model_可由环境变量覆盖",
+    ),
+    (
+        "M64 build_report 读不存在的 metrics 键 → 单测全绿、真跑 KeyError",
+        [
+            ("scripts/invariance_queries40_run.py",
+             'b1["summary"]["ttft_ms"]["p50"]',
+             'b1["metrics"]["ttft_ms"]["p50"]'),
+        ],
+        "tests/test_queries40_report.py::test_build_report_只读真实报告字段",
     ),
 ]
 

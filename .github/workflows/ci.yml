@@ -2,15 +2,22 @@ name: tests
 on: [push, pull_request]
 permissions:
   contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   tests:
+    timeout-minutes: 30
     runs-on: ubuntu-latest
     strategy:
       matrix:
         python: ['3.10', '3.12']
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: ${{ matrix.python }}
       - run: python -m pip install -e '.[dev]'
@@ -20,19 +27,23 @@ jobs:
       - if: matrix.python == '3.12'
         run: python scripts/red_check.py
       - run: python -m pip wheel --no-deps . -w dist
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
+          retention-days: 30
           name: test-results-${{ matrix.python }}
           path: results/junit.xml
 
   # 影子门禁：拿仓库里那 5 次实测基线互相判定，只留读数、不阻断（换成 --strict 才会拦人）。
   # 目的：门禁阈值先在这里跑一段时间，看误报率，再决定要不要上强制门。
   shadow-gate:
+    timeout-minutes: 30
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: '3.12'
       - run: python -m pip install -e .
